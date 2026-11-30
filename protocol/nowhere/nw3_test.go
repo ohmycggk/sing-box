@@ -237,9 +237,19 @@ func TestNowhereV3CarrierScopedPreludeEnvValidation(t *testing.T) {
 
 func TestPacketPipeCloseDrainsAndRejectsWrites(t *testing.T) {
 	t.Parallel()
-	p := newPacketPipe()
+	dest := M.ParseSocksaddr("127.0.0.1:5353")
+	p := newPacketPipe(dest)
 	c := p.netConn()
-	_, err := c.Write([]byte("queued-up"))
+	_, err := c.Write([]byte("ping"))
+	require.NoError(t, err)
+	rb := buf.NewSize(16)
+	defer rb.Release()
+	gotDest, err := p.ReadPacket(rb)
+	require.NoError(t, err)
+	require.Equal(t, dest, gotDest)
+	require.Equal(t, "ping", string(rb.Bytes()))
+
+	_, err = c.Write([]byte("queued-up"))
 	require.NoError(t, err)
 	b := buf.NewSize(16)
 	_, err = b.Write([]byte("queued-down"))
@@ -734,8 +744,11 @@ func (r *nw3TestRouter) RoutePacketConnectionEx(ctx context.Context, conn N.Pack
 			defer buffer.Release()
 			for {
 				buffer.FullReset()
-				_, err := conn.ReadPacket(buffer)
+				dest, err := conn.ReadPacket(buffer)
 				if err != nil {
+					return
+				}
+				if dest != metadata.Destination {
 					return
 				}
 				if _, err := upstream.Write(buffer.Bytes()); err != nil {

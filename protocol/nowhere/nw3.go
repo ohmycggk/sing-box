@@ -373,8 +373,9 @@ func (u *routerNw3Upstream) DialTCP(ctx context.Context, target wire.Target) (ne
 
 func (u *routerNw3Upstream) DialUDP(ctx context.Context, target wire.Target) (net.Conn, error) {
 	ctx = context.WithoutCancel(log.ContextWithNewID(ctx))
-	packetConn := newPacketPipe()
-	u.router.RoutePacketConnectionEx(ctx, packetConn, u.metadata(target), nil)
+	metadata := u.metadata(target)
+	packetConn := newPacketPipe(metadata.Destination)
+	u.router.RoutePacketConnectionEx(ctx, packetConn, metadata, nil)
 	return packetConn.netConn(), nil
 }
 
@@ -440,9 +441,10 @@ func nowhereV3DatagramOverhead(morphEnabled bool, transport string) int {
 // writes packets through the sing interface while the protocol side sees a
 // datagram-oriented net.Conn. One Read/Write moves exactly one packet.
 type packetPipe struct {
-	in     chan []byte
-	out    chan []byte
-	closed chan struct{}
+	destination M.Socksaddr
+	in          chan []byte
+	out         chan []byte
+	closed      chan struct{}
 
 	closeOnce         sync.Once
 	readDeadline      pipe.Deadline
@@ -451,8 +453,9 @@ type packetPipe struct {
 	connWriteDeadline pipe.Deadline
 }
 
-func newPacketPipe() *packetPipe {
+func newPacketPipe(destination M.Socksaddr) *packetPipe {
 	return &packetPipe{
+		destination:       destination,
 		in:                make(chan []byte, 64),
 		out:               make(chan []byte, 64),
 		closed:            make(chan struct{}),
@@ -468,7 +471,7 @@ func (p *packetPipe) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	case payload := <-p.in:
 		n := copy(buffer.FreeBytes(), payload)
 		buffer.Truncate(n)
-		return M.Socksaddr{}, nil
+		return p.destination, nil
 	case <-p.closed:
 		return M.Socksaddr{}, net.ErrClosed
 	case <-p.readDeadline.Wait():
@@ -596,7 +599,7 @@ func (c *packetPipeConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-func (c *packetPipeConn) RemoteAddr() net.Addr { return M.Socksaddr{} }
+func (c *packetPipeConn) RemoteAddr() net.Addr { return c.destination }
 
 var (
 	_ portal.Upstream = (*routerNw3Upstream)(nil)

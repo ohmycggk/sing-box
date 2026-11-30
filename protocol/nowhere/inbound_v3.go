@@ -150,16 +150,14 @@ func (h *InboundV3) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 		return nil
 	}
 	h.started = true
-	h.lifecycleMu.Unlock()
-
-	logNowhereV3PortalFingerprint(h.logger, h.tlsConfig)
 	serveCtx, cancelServe := context.WithCancel(h.ctx)
 	serveDone := make(chan struct{})
-	h.lifecycleMu.Lock()
 	h.serveCtx = serveCtx
 	h.cancelServe = cancelServe
 	h.serveDone = serveDone
 	h.lifecycleMu.Unlock()
+
+	logNowhereV3PortalFingerprint(h.logger, h.tlsConfig)
 	if err := h.serve(serveCtx, serveDone); err != nil {
 		h.lifecycleMu.Lock()
 		h.started = false
@@ -271,6 +269,13 @@ func (h *InboundV3) InterfaceUpdated(ctx context.Context) {
 	serveCtx, newCancel := context.WithCancel(h.ctx)
 	done := make(chan struct{})
 	h.lifecycleMu.Lock()
+	if h.closed {
+		h.restarting = false
+		h.lifecycleMu.Unlock()
+		newCancel()
+		close(done)
+		return
+	}
 	h.serveCtx = serveCtx
 	h.cancelServe = newCancel
 	h.serveDone = done

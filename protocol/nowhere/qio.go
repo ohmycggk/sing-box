@@ -196,19 +196,22 @@ func (g *preAuthGate) clear() {
 // qioListener adapts *quic.Listener to the vendored qio.Listener.
 type qioListener struct {
 	listener          *quic.Listener
+	transport         *quic.Transport
 	congestionControl quicsettings.CongestionControl
 	gate              *preAuthGate
 	stopCtx           func() bool
+	closeOnce         sync.Once
+	closeErr          error
 }
 
 var _ qio.Listener = (*qioListener)(nil)
 
-func newQIOListener(listener *quic.Listener, congestionControl quicsettings.CongestionControl, gate *preAuthGate, stopCtx func() bool) *qioListener {
+func newQIOListener(listener *quic.Listener, transport *quic.Transport, congestionControl quicsettings.CongestionControl, gate *preAuthGate) *qioListener {
 	return &qioListener{
 		listener:          listener,
+		transport:         transport,
 		congestionControl: congestionControl,
 		gate:              gate,
-		stopCtx:           stopCtx,
 	}
 }
 
@@ -228,13 +231,22 @@ func (l *qioListener) Accept(ctx context.Context) (qio.Conn, error) {
 }
 
 func (l *qioListener) Close() error {
-	if l.stopCtx != nil {
-		l.stopCtx()
-	}
-	if l.gate != nil {
-		l.gate.clear()
-	}
-	return l.listener.Close()
+	l.closeOnce.Do(func() {
+		if l.stopCtx != nil {
+			l.stopCtx()
+		}
+		if l.gate != nil {
+			l.gate.clear()
+		}
+		err := l.listener.Close()
+		if l.transport != nil {
+			if trErr := l.transport.Close(); err == nil {
+				err = trErr
+			}
+		}
+		l.closeErr = err
+	})
+	return l.closeErr
 }
 
 // connectedPacketConn presents a connected UDP socket as a net.PacketConn so
@@ -342,6 +354,9 @@ func dialNowhereV3QUICCarrier(ctx context.Context, dialer N.Dialer, destination 
 		_ = packetConn.Close()
 		return nil, err
 	}
+	context.AfterFunc(qconn.Context(), func() {
+		_ = packetConn.Close()
+	})
 	qconn.SetCongestionControl(quicpkg.NewCongestionController(ctx, qconn, congestionControl))
 	return newQIOConn(qconn), nil
 }
@@ -366,10 +381,15 @@ func listenNowhereV3QUIC(ctx context.Context, packetConn net.PacketConn, tlsConf
 	}
 	listener, err := transport.Listen(tlsConfig, quicConfig)
 	if err != nil {
+		_ = transport.Close()
 		return nil, err
 	}
-	stopCtx := context.AfterFunc(ctx, func() {
-		_ = listener.Close()
+	ql := newQIOListener(listener, transport, congestionControl, gate)
+	ready := make(chan struct{})
+	ql.stopCtx = context.AfterFunc(ctx, func() {
+		<-ready
+		_ = ql.Close()
 	})
-	return newQIOListener(listener, congestionControl, gate, stopCtx), nil
+	close(ready)
+	return ql, nil
 }

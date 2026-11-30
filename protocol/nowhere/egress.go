@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -53,9 +54,11 @@ type EgressInbound struct {
 	dialTCP          func(ctx context.Context, addr string) (net.Conn, error)
 	upstream         *routerNw3Upstream
 
-	runCtx    context.Context
-	cancelRun context.CancelFunc
-	done      chan struct{}
+	lifecycleMu sync.Mutex
+	closed      bool
+	runCtx      context.Context
+	cancelRun   context.CancelFunc
+	done        chan struct{}
 }
 
 func NewEgressInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NowhereEgressInboundOptions) (adapter.Inbound, error) {
@@ -161,9 +164,25 @@ func (h *EgressInbound) Start(stage adapter.StartStage, scope *adapter.Scope) er
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	h.runCtx, h.cancelRun = context.WithCancel(h.ctx)
-	h.done = make(chan struct{})
-	go h.run(h.runCtx)
+	h.lifecycleMu.Lock()
+	if h.closed {
+		h.lifecycleMu.Unlock()
+		return net.ErrClosed
+	}
+	if h.cancelRun != nil {
+		h.lifecycleMu.Unlock()
+		return nil
+	}
+	runCtx, cancelRun := context.WithCancel(h.ctx)
+	done := make(chan struct{})
+	h.runCtx = runCtx
+	h.cancelRun = cancelRun
+	h.done = done
+	h.lifecycleMu.Unlock()
+	go func() {
+		defer close(done)
+		h.run(runCtx)
+	}()
 	if scope != nil {
 		scope.Add(h.Close)
 	}
@@ -177,7 +196,6 @@ func (h *EgressInbound) Start(stage adapter.StartStage, scope *adapter.Scope) er
 // owns the per-carrier retry loops, so this loop mostly sees construction
 // errors.
 func (h *EgressInbound) run(ctx context.Context) {
-	defer close(h.done)
 	for {
 		err := egress.Run(ctx, egress.Config{
 			SharedKey:        h.sharedKey,
@@ -213,11 +231,16 @@ func (h *EgressInbound) run(ctx context.Context) {
 }
 
 func (h *EgressInbound) Close() error {
-	if h.cancelRun != nil {
-		h.cancelRun()
+	h.lifecycleMu.Lock()
+	h.closed = true
+	cancelRun := h.cancelRun
+	done := h.done
+	h.lifecycleMu.Unlock()
+	if cancelRun != nil {
+		cancelRun()
 	}
-	if h.done != nil {
-		<-h.done
+	if done != nil {
+		<-done
 	}
 	return nil
 }
