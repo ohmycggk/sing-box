@@ -15,6 +15,8 @@ icon: material/new-box
   "password": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
   "net": "tcp",
   "morph": true,
+  "cipher": "chacha",
+  "grade": "full",
   "tls": {},
   "quic_congestion_control": "bbr",
 
@@ -68,6 +70,18 @@ Morph is not negotiated in-band: it must match the client. The two stacks
 derive the transform differently, so every peer on a hop must run the same
 stack.
 
+#### cipher
+
+Nowhere 3.5 Morph cipher: `chacha` (ChaCha20-IETF, the default) or `aes`
+(AES-128-CTR). It is validated even when `morph` is off, and it must match the
+client. Nowhere 2 rejects it.
+
+#### grade
+
+Nowhere 3.5 Morph masking grade: `full` (the default) or `core`. It is
+validated even when `morph` is off, and it must match the client. Nowhere 2
+rejects it.
+
 #### net
 
 Nowhere 3 transport: `"tcp"` (TLS over TCP, UDP flows carried as UoT) or
@@ -97,12 +111,14 @@ implies `["udp"]`.
 #### egress
 
 Nowhere 3 exit-bridge mode. When `true`, the Portal does not route flows
-locally: it accepts a single
-[Nowhere Egress](/configuration/inbound/nowhere-egress/) registration over
-QUIC and forwards every authenticated flow to that exit.
+locally: it accepts
+[Nowhere Egress](/configuration/inbound/nowhere-egress/) registrations on its
+carrier and forwards every authenticated flow to one of them.
 
-Requires `net: "udp"` — the registration handshake only exists on the QUIC
-transport. Rejected on the `nw2` stack.
+Registrations form one FIFO. A QUIC registration returns to the tail after
+each flow and keeps serving; a TLS registration carries exactly one flow.
+Works on both transports (`net: "tcp"` and `net: "udp"`). Rejected on the
+`nw2` stack.
 
 #### tls
 
@@ -128,8 +144,6 @@ Recommended native example:
 {
   "enabled": true,
   "alpn": ["nw3"],
-  "min_version": "1.3",
-  "max_version": "1.3",
   "certificate_path": "/path/cert.pem",
   "key_path": "/path/key.pem"
 }
@@ -155,7 +169,7 @@ with `nw2`. Differences from the legacy fields:
 | TLS version | Pinned to TLS 1.3. `tls.min_version` / `tls.max_version` are rejected. |
 | TLS stack | Standard library only. `tls.utls` / `tls.ech` / `tls.reality` are rejected; `tls.acme` / `tls.certificate_provider` are rejected (a static certificate is required). |
 | Key | Exactly 32 lowercase hex characters (`[0-9a-f]{32}`). The lenient `nw2` rules (32–64, odd lengths) do not apply. |
-| Morph | Defaults to **on**. An explicit `morph` still wins. The Nowhere 3 Morph transform uses a different derivation than `nw2`, so both ends of a hop must run the same stack. |
+| Morph | Defaults to **on**. An explicit `morph` still wins. Nowhere 3.5 additionally supports `cipher` (`chacha` default or `aes`) and `grade` (`full` default or `core`), both validated even when `morph` is off. Both ends must match. |
 | Transports | Exactly one per endpoint, selected by `net`. |
 | Chaining | `next` is rejected; Nowhere 3 has no native Portal chaining. |
 | Admission limits | `max_unauthenticated_connections` / `max_unauthenticated_per_source` are rejected; the vendored Portal owns its own limits. |
@@ -186,9 +200,9 @@ On startup the Portal logs the leaf certificate's SHA-256 fingerprint so a
 
 Nowhere 2.2.1 (`nw2`) is the legacy stack, kept for compatibility with pre-nw3
 peers. Select it by setting `tls.alpn` to `["nw2"]` (or any other single ALPN
-value the legacy clients negotiate); `net` and `egress` are rejected on this
-stack. It negotiates exactly the configured ALPN and does not interoperate with
-legacy 1.8 peers.
+value the legacy clients negotiate); `net`, `egress`, `cipher`, and `grade` are
+rejected on this stack. It negotiates exactly the configured ALPN and does not
+interoperate with legacy 1.8 peers.
 
 It accepts TLS/TCP and (with `with_quic`) QUIC/UDP transports, authenticates
 clients, and routes TCP/UDP targets through the SingBox router (unless chained

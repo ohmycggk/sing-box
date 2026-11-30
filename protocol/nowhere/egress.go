@@ -1,10 +1,10 @@
-//go:build with_quic
-
 package nowhere
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -16,9 +16,11 @@ import (
 	"github.com/sagernet/sing-box/protocol/nowhere/core/egress"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/morph"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/qio"
+	nwruntime "github.com/sagernet/sing-box/protocol/nowhere/core/runtime"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/wire"
 	"github.com/sagernet/sing-box/protocol/nowhere/internal/quicsettings"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // nowhereEgressReconnectDelay matches the reference CLI: a dropped
@@ -30,16 +32,26 @@ func RegisterEgressInbound(registry *inbound.Registry) {
 }
 
 // EgressInbound is the Nowhere 3 Egress client. It never listens: it dials the
-// Portal over QUIC, registers as the Portal's single exit, and serves the flows
-// the Portal opens through the sing-box router. A second Egress is rejected by
-// the Portal (ErrBusy) and keeps retrying without preempting the current owner.
+// Portal over QUIC or TLS, registers as one of that Portal's exits, and serves
+// the flows the Portal opens through the sing-box router. A QUIC registration
+// stays claimable and carries many flows; a TLS registration carries exactly
+// one flow, so the TLS side keeps a standby pool in step with demand. A Portal
+// whose pending set is full answers BUSY, and this inbound keeps retrying
+// without preempting the exits already registered.
 type EgressInbound struct {
 	inbound.Adapter
-	ctx       context.Context
-	logger    log.ContextLogger
-	sharedKey string
-	dialQUIC  func(ctx context.Context) (qio.Conn, error)
-	upstream  *routerNw3Upstream
+	ctx              context.Context
+	logger           log.ContextLogger
+	sharedKey        string
+	morph            bool
+	morphCipher      morph.Cipher
+	morphGrade       morph.Grade
+	portalAddr       string
+	tlsConfig        *tls.Config
+	datagramOverhead int
+	dialQUIC         func(ctx context.Context) (qio.Conn, error)
+	dialTCP          func(ctx context.Context, addr string) (net.Conn, error)
+	upstream         *routerNw3Upstream
 
 	runCtx    context.Context
 	cancelRun context.CancelFunc
@@ -55,6 +67,40 @@ func NewEgressInbound(ctx context.Context, router adapter.Router, logger log.Con
 	}
 	if options.Server == "" || options.ServerPort == 0 {
 		return nil, E.New("nowhere: missing server")
+	}
+	// An omitted net is QUIC, the Nowhere 3 egress default, so existing
+	// configurations keep dialing over UDP. nowhereV3Net maps an omitted value
+	// to the Portal listener default (tcp), so the egress default is applied
+	// before that resolution.
+	requestedNet := options.Net
+	if requestedNet == "" {
+		requestedNet = nowhereV3NetUDP
+	}
+	netName, err := nowhereV3Net(requestedNet)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: egress net")
+	}
+	if netName == nowhereV3NetUDP && !quicIncluded {
+		return nil, C.ErrQUICNotIncluded
+	}
+	morphCipher, err := nowhereV3MorphCipher(options.Cipher)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: cipher")
+	}
+	morphGrade, err := nowhereV3MorphGrade(options.Grade)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: grade")
+	}
+	morphEnabled := resolveNowhereMorph(options.Morph, nowhereStackNw3)
+	// Validate Nowhere 3.5 runtime env settings at construction time so a typo
+	// fails config load instead of looping forever in run().
+	if _, err := nwruntime.Load(options.Password, morphEnabled && netName == nowhereV3NetUDP); err != nil {
+		return nil, E.Cause(err, "nowhere: egress runtime")
+	}
+	if morphEnabled && netName == nowhereV3NetTCP {
+		if err := morph.ValidateTCPPreludeEnv(); err != nil {
+			return nil, E.Cause(err, "nowhere: egress runtime")
+		}
 	}
 	congestionControl, err := quicsettings.ParseCongestionControl(options.QUICCongestionControl)
 	if err != nil {
@@ -79,22 +125,36 @@ func NewEgressInbound(ctx context.Context, router adapter.Router, logger log.Con
 	if err != nil {
 		return nil, err
 	}
-	var morphKeys *morph.Keys
-	if resolveNowhereMorph(options.Morph, nowhereStackNw3) {
-		keys := nowhereV3MorphKeys(options.Password)
-		morphKeys = &keys
+	morphKeys, err := nowhereV3MorphKeys(options.Password, morphCipher, morphGrade, morphEnabled && netName == nowhereV3NetUDP)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: morph keys")
 	}
-	dialQUIC := func(dialCtx context.Context) (qio.Conn, error) {
-		return dialNowhereV3QUICCarrier(dialCtx, egressDialer, endpoint, tlsConfig, options.QUICOptions, congestionControl, morphKeys)
+	egressInbound := &EgressInbound{
+		Adapter:          inbound.NewAdapter(C.TypeNowhereEgress, tag),
+		ctx:              ctx,
+		logger:           logger,
+		sharedKey:        options.Password,
+		morph:            morphEnabled,
+		morphCipher:      morphCipher,
+		morphGrade:       morphGrade,
+		portalAddr:       endpoint.String(),
+		tlsConfig:        tlsConfig,
+		datagramOverhead: nowhereV3DatagramOverhead(morphEnabled, netName),
+		upstream:         newRouterNw3Upstream(tag, C.TypeNowhereEgress, "", router),
 	}
-	return &EgressInbound{
-		Adapter:   inbound.NewAdapter(C.TypeNowhereEgress, tag),
-		ctx:       ctx,
-		logger:    logger,
-		sharedKey: options.Password,
-		dialQUIC:  dialQUIC,
-		upstream:  newRouterNw3Upstream(tag, C.TypeNowhereEgress, "", router),
-	}, nil
+	if netName == nowhereV3NetUDP {
+		egressInbound.dialQUIC = func(dialCtx context.Context) (qio.Conn, error) {
+			return dialNowhereV3QUICCarrier(dialCtx, egressDialer, endpoint, tlsConfig.Clone(), options.QUICOptions, congestionControl, morphKeys)
+		}
+	} else {
+		// The vendored Egress derives the Morph keys, wraps the socket below
+		// TLS and performs the TLS 1.3 handshake itself, so the host only
+		// supplies the raw TCP dial.
+		egressInbound.dialTCP = func(dialCtx context.Context, addr string) (net.Conn, error) {
+			return egressDialer.DialContext(dialCtx, "tcp", M.ParseSocksaddr(addr))
+		}
+	}
+	return egressInbound, nil
 }
 
 func (h *EgressInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -110,33 +170,44 @@ func (h *EgressInbound) Start(stage adapter.StartStage, scope *adapter.Scope) er
 	return nil
 }
 
-// run owns one registration at a time: egress.Run dials the Portal, registers,
-// and serves flows until the connection drops. Every drop returns here, waits
-// out the cooldown, and dials again, so a restarted Portal or a stolen exit is
-// picked up without operator action.
+// run owns the registration: egress.Run dials the Portal over the configured
+// carrier and serves flows until the connection drops (QUIC) or the TLS
+// supervisor stops. Every stop returns here, waits out the cooldown, and dials
+// again, so a restarted Portal is picked up without operator action. The core
+// owns the per-carrier retry loops, so this loop mostly sees construction
+// errors.
 func (h *EgressInbound) run(ctx context.Context) {
 	defer close(h.done)
 	for {
 		err := egress.Run(ctx, egress.Config{
-			SharedKey: h.sharedKey,
-			DialQUIC:  h.dialQUIC,
-			Upstream:  h.upstream,
+			SharedKey:        h.sharedKey,
+			Morph:            h.morph,
+			MorphCipher:      h.morphCipher,
+			MorphGrade:       h.morphGrade,
+			PortalAddr:       h.portalAddr,
+			TLS:              h.tlsConfig,
+			DialQUIC:         h.dialQUIC,
+			DialTCP:          h.dialTCP,
+			Upstream:         h.upstream,
+			DatagramOverhead: h.datagramOverhead,
 		})
 		if ctx.Err() != nil {
 			return
 		}
 		switch {
 		case errors.Is(err, egress.ErrBusy):
-			h.logger.Warn("nowhere egress: portal already has an exit registered; retrying")
+			h.logger.Warn("nowhere egress: portal pending set is full; retrying")
 		case err != nil:
 			h.logger.Warn(E.Cause(err, "nowhere egress: registration dropped; reconnecting"))
 		default:
 			h.logger.Warn("nowhere egress: registration closed; reconnecting")
 		}
+		timer := time.NewTimer(nowhereEgressReconnectDelay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(nowhereEgressReconnectDelay):
+		case <-timer.C:
 		}
 	}
 }

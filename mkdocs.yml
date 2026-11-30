@@ -175,6 +175,7 @@ nav:
           - Hysteria2: configuration/inbound/hysteria2.md
           - AnyTLS: configuration/inbound/anytls.md
           - Nowhere: configuration/inbound/nowhere.md
+          - Nowhere Egress: configuration/inbound/nowhere-egress.md
           - Snell: configuration/inbound/snell.md
           - Tun: configuration/inbound/tun.md
           - Redirect: configuration/inbound/redirect.md

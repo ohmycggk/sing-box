@@ -67,6 +67,44 @@ func TestQUICDisabledRejectsUDPInbound(t *testing.T) {
 	}
 }
 
+func TestQUICDisabledNowhereV3EgressTCPAllowedUDPRejected(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	exitTCP, err := NewEgressInbound(context.Background(), &nw3TestRouter{}, logger, "nw3-egress-tcp", option.NowhereEgressInboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetTCP,
+		Insecure:      true,
+	})
+	if err != nil {
+		t.Fatalf("TLS egress without with_quic failed: %v", err)
+	}
+	_ = exitTCP.(*EgressInbound).Close()
+
+	for _, netVal := range []string{"", nowhereV3NetUDP} {
+		_, err := NewEgressInbound(context.Background(), &nw3TestRouter{}, logger, "nw3-egress-udp", option.NowhereEgressInboundOptions{
+			ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+			Password:      testNw3Key,
+			Net:           netVal,
+			Insecure:      true,
+		})
+		if !errors.Is(err, C.ErrQUICNotIncluded) {
+			t.Fatalf("QUIC egress net=%q error = %v, want ErrQUICNotIncluded", netVal, err)
+		}
+	}
+
+	_, err = NewOutbound(context.Background(), nil, logger, "nw3-out-udp", option.NowhereOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetUDP,
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+		},
+	})
+	if !errors.Is(err, C.ErrQUICNotIncluded) {
+		t.Fatalf("nw3 UDP outbound error = %v, want ErrQUICNotIncluded", err)
+	}
+}
+
 func tcpOnlyOutboundOptions() option.NowhereOutboundOptions {
 	pool := 0
 	return option.NowhereOutboundOptions{

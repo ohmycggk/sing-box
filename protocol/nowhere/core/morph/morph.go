@@ -11,6 +11,8 @@
 package morph
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -23,31 +25,47 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/protocol/nowhere/core/internal/bufpool"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/internal/chacha20"
+	"github.com/sagernet/sing-box/protocol/nowhere/core/runtime"
 )
 
 const (
-	nonceLen      = 12
-	preludeLen    = 64
-	streamLimit   = (1 << 38) - 64
-	preludeEnv    = "NOW_MORPH_TCP_PRELUDE"
-	morphRootSalt = "nowhere/nw3/morph"
+	nonceLen          = 12
+	udpPreludeLen     = 12
+	preludeLen        = 64
+	maxPooledUDPMask  = 2048
+	maxRetainedUDPBuf = bufpool.UDPSize + nonceLen
+	preludeEnv        = "NOW_MORPH_TCP_PRELUDE"
+	morphRootSalt     = "nowhere/nw3/morph"
 )
+
+var udpMaskPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxPooledUDPMask)
+		return &b
+	},
+}
 
 // Keys are the directional Morph outputs for one shared key.
 //
-// Copies made from the same Derive call share one Vector prelude identity and
-// one Portal replay registry. Keys constructed field by field have neither and
-// cannot send or accept an authenticated Morph TCP prelude.
+// Copies made from the same Derive, DeriveWithCipher, or DeriveWithOptions call
+// share one Vector prelude identity and one Portal replay registry. Keys
+// constructed field by field have neither and cannot send or accept an
+// authenticated Morph TCP prelude. The zero values of Cipher and Grade select
+// ChaCha20-IETF and Full Morph.
 type Keys struct {
 	TCPC2S [32]byte
 	TCPS2C [32]byte
 	UDPC2S [32]byte
 	UDPS2C [32]byte
+	Cipher Cipher
+	Grade  Grade
 	state  *preludeState
 }
 
-// Derive builds Morph keys. sharedKey is the same raw text used for authentication.
+// Derive builds Morph keys using the default ChaCha20-IETF cipher and Full
+// Morph grade. sharedKey is the same raw text used for authentication.
 func Derive(sharedKey []byte) Keys {
 	root := hmacSHA256([]byte(morphRootSalt), sharedKey)
 	return Keys{
@@ -55,8 +73,31 @@ func Derive(sharedKey []byte) Keys {
 		TCPS2C: expand(root, "tcp s2c"),
 		UDPC2S: expand(root, "udp c2s"),
 		UDPS2C: expand(root, "udp s2c"),
+		Cipher: CipherChaCha,
+		Grade:  GradeFull,
 		state:  newPreludeState(root),
 	}
+}
+
+// DeriveWithCipher builds Morph keys using the selected cipher and Full Morph
+// grade.
+func DeriveWithCipher(sharedKey []byte, c Cipher) (Keys, error) {
+	return DeriveWithOptions(sharedKey, c, GradeFull)
+}
+
+// DeriveWithOptions builds Morph keys using the selected Nowhere 3.5 cipher
+// and masking grade.
+func DeriveWithOptions(sharedKey []byte, c Cipher, g Grade) (Keys, error) {
+	if !c.Valid() {
+		return Keys{}, errInvalidCipher
+	}
+	if !g.Valid() {
+		return Keys{}, errInvalidGrade
+	}
+	keys := Derive(sharedKey)
+	keys.Cipher = c
+	keys.Grade = g
+	return keys, nil
 }
 
 func hmacSHA256(key, data []byte) [32]byte {
@@ -82,6 +123,13 @@ const (
 	preludeFull8
 	preludeLow7
 )
+
+// ValidateTCPPreludeEnv validates NOW_MORPH_TCP_PRELUDE without consuming a
+// prelude counter. Unset selects the default fade policy.
+func ValidateTCPPreludeEnv() error {
+	_, err := preludePolicyFromEnv()
+	return err
+}
 
 func preludePolicyFromEnv() (preludePolicy, error) {
 	value, ok := os.LookupEnv(preludeEnv)
@@ -172,6 +220,12 @@ func WrapTCPClient(conn net.Conn, keys Keys) (net.Conn, error) {
 	if keys.state == nil {
 		return nil, errPreludeState
 	}
+	if !keys.Cipher.Valid() {
+		return nil, errInvalidCipher
+	}
+	if !keys.Grade.Valid() {
+		return nil, errInvalidGrade
+	}
 	identity, counter, err := keys.state.allocate()
 	if err != nil {
 		return nil, err
@@ -188,16 +242,28 @@ func WrapTCPClient(conn net.Conn, keys Keys) (net.Conn, error) {
 	if err := readEntropy(nonce[:]); err != nil {
 		return nil, err
 	}
+	readCipher, err := newTCPCipher(keys.Cipher, &keys.TCPS2C, &nonce)
+	if err != nil {
+		return nil, err
+	}
+	writeCipher, err := newTCPCipher(keys.Cipher, &keys.TCPC2S, &nonce)
+	if err != nil {
+		return nil, err
+	}
 	encodePrelude(keys.state, &prelude, &nonce, identity, counter)
 	pref := make([]byte, 0, preludeLen+nonceLen)
 	pref = append(pref, prelude[:]...)
 	pref = append(pref, nonce[:]...)
 	return &tcpConn{
-		Conn:      conn,
-		readKey:   keys.TCPS2C,
-		writeKey:  keys.TCPC2S,
-		nonce:     nonce,
-		writePref: pref,
+		Conn:        conn,
+		cipher:      keys.Cipher,
+		grade:       keys.Grade,
+		readKey:     keys.TCPS2C,
+		writeKey:    keys.TCPC2S,
+		nonce:       nonce,
+		readCipher:  readCipher,
+		writeCipher: writeCipher,
+		writePref:   pref,
 	}, nil
 }
 
@@ -210,6 +276,8 @@ func WrapTCPClient(conn net.Conn, keys Keys) (net.Conn, error) {
 func WrapTCPServer(conn net.Conn, keys Keys) net.Conn {
 	return &tcpConn{
 		Conn:     conn,
+		cipher:   keys.Cipher,
+		grade:    keys.Grade,
 		readKey:  keys.TCPC2S,
 		writeKey: keys.TCPS2C,
 		server:   true,
@@ -244,8 +312,14 @@ func ReleaseAuthenticated(conn net.Conn, deadline time.Time) error {
 
 type tcpConn struct {
 	net.Conn
+	cipher            Cipher
+	grade             Grade
 	readKey, writeKey [32]byte
 	nonce             [nonceLen]byte
+	readCipher        *tcpCipher
+	writeCipher       *tcpCipher
+	readRecord        recordState
+	writeRecord       recordState
 	readOff, writeOff uint64
 	writePref         []byte
 	server            bool
@@ -254,6 +328,14 @@ type tcpConn struct {
 	bootstrapped      bool
 	bootErr           error
 	readMu, writeMu   sync.Mutex
+}
+
+func (c *tcpConn) unmaskRead(data []byte) error {
+	if c.grade == GradeCore {
+		return c.readRecord.apply(c.readCipher, c.readOff, data, true)
+	}
+	c.readCipher.xorKeyStream(data, data)
+	return nil
 }
 
 func (c *tcpConn) Read(p []byte) (int, error) {
@@ -273,18 +355,27 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 		if len(c.pending) > 0 {
 			n := copy(p, c.pending)
 			c.pending = c.pending[n:]
+			if len(c.pending) == 0 {
+				c.pending = nil
+			}
 			return n, nil
 		}
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := checkLimit(c.readOff, len(p)); err != nil {
-		return 0, err
+	remaining := c.readCipher.remaining(c.readOff)
+	if remaining == 0 {
+		return 0, c.readCipher.exhaustedErr()
+	}
+	if uint64(len(p)) > remaining {
+		p = p[:int(remaining)]
 	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
-		chacha20.XORKeyStreamAt(p[:n], p[:n], &c.readKey, &c.nonce, c.readOff)
+		if applyErr := c.unmaskRead(p[:n]); applyErr != nil {
+			return 0, applyErr
+		}
 		c.readOff += uint64(n)
 	}
 	return n, err
@@ -309,6 +400,12 @@ func (c *tcpConn) bootstrapOnce() error {
 	if c.state == nil {
 		return errPreludeState
 	}
+	if !c.cipher.Valid() {
+		return errInvalidCipher
+	}
+	if !c.grade.Valid() {
+		return errInvalidGrade
+	}
 	if err := setLinger(c.Conn, 0); err != nil {
 		return err
 	}
@@ -326,6 +423,18 @@ func (c *tcpConn) bootstrapOnce() error {
 	if !c.state.registry().precheck(identity, counter) {
 		return ErrPreludeRejected
 	}
+	rc, err := newTCPCipher(c.cipher, &c.readKey, &c.nonce)
+	if err != nil {
+		return err
+	}
+	wc, err := newTCPCipher(c.cipher, &c.writeKey, &c.nonce)
+	if err != nil {
+		return err
+	}
+	c.readCipher = rc
+	c.writeMu.Lock()
+	c.writeCipher = wc
+	c.writeMu.Unlock()
 	pending, err := c.readClientHello()
 	if err != nil {
 		return err
@@ -343,6 +452,9 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 	if len(c.writePref) > 0 {
 		n, err := c.Conn.Write(c.writePref)
 		c.writePref = c.writePref[n:]
+		if len(c.writePref) == 0 {
+			c.writePref = nil
+		}
 		if err != nil || len(c.writePref) > 0 {
 			if err == nil {
 				err = io.ErrShortWrite
@@ -353,14 +465,76 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := checkLimit(c.writeOff, len(p)); err != nil {
-		return 0, err
+	if c.writeCipher == nil {
+		return 0, errNotBootstrapped
 	}
-	buf := append([]byte(nil), p...)
-	chacha20.XORKeyStreamAt(buf, buf, &c.writeKey, &c.nonce, c.writeOff)
-	n, err := c.Conn.Write(buf)
-	c.writeOff += uint64(n)
-	return n, err
+	remaining := c.writeCipher.remaining(c.writeOff)
+	if remaining == 0 {
+		return 0, c.writeCipher.exhaustedErr()
+	}
+	count := len(p)
+	exhaustedAfter := false
+	if uint64(count) > remaining {
+		count = int(remaining)
+		exhaustedAfter = true
+	}
+	bp := bufpool.GetTCP()
+	defer bufpool.PutTCP(bp)
+	scratch := *bp
+	written := 0
+	for written < count {
+		chunk := count - written
+		if chunk > len(scratch) {
+			chunk = len(scratch)
+		}
+		buf := scratch[:chunk]
+		plain := p[written : written+chunk]
+		if c.grade == GradeCore {
+			copy(buf, plain)
+			nextRecord := c.writeRecord
+			if err := nextRecord.apply(c.writeCipher, c.writeOff, buf, false); err != nil {
+				return written, err
+			}
+			n, err := c.Conn.Write(buf)
+			if n == chunk {
+				c.writeRecord = nextRecord
+				c.writeOff += uint64(n)
+				written += n
+				if err != nil {
+					return written, err
+				}
+				continue
+			}
+			if n > 0 {
+				c.writeRecord.advanceSlice(plain[:n])
+				c.writeOff += uint64(n)
+				written += n
+			} else if err == nil {
+				err = io.ErrShortWrite
+			}
+			return written, err
+		}
+		c.writeCipher.xorKeyStream(buf, plain)
+		n, err := c.Conn.Write(buf)
+		if n > 0 {
+			c.writeOff += uint64(n)
+			written += n
+		}
+		if n != chunk {
+			_ = c.writeCipher.seek(c.writeOff)
+			if n == 0 && err == nil {
+				err = io.ErrShortWrite
+			}
+			return written, err
+		}
+		if err != nil {
+			return written, err
+		}
+	}
+	if exhaustedAfter {
+		return written, c.writeCipher.exhaustedErr()
+	}
+	return written, nil
 }
 
 // silentConn keeps a rejected Morph TCP socket from being drained. Reads fail
@@ -372,37 +546,129 @@ type silentConn struct {
 
 func (c *silentConn) Read([]byte) (int, error) { return 0, c.err }
 
-func checkLimit(offset uint64, n int) error {
-	if n < 0 || offset+uint64(n) > streamLimit {
-		return errors.New("nw3: Morph TCP keystream exhausted")
-	}
-	return nil
-}
-
 // WrapPacketConn masks each UDP datagram with a fresh nonce.
 // Client sockets send with udp c2s and receive with udp s2c.
 // A server socket drops a long-header QUIC datagram whose version is not one
 // that Nowhere 3.2's quinn 0.11.19 accepts, before the host QUIC stack can
 // answer it. Short headers pass. Clients do not filter.
 //
+// A client socket also sends one independent 12-byte UDP Prelude before the
+// first QUIC datagram on that socket. The Prelude is not masked and carries no
+// nonce. Portal discards datagrams of 12 bytes or fewer and does not require
+// one to arrive. Server sockets send no Prelude.
+//
 // The result is not a *net.UDPConn, so quic-go does not take its batching path.
 // It reads through PacketConn.ReadFrom, which is where the server filter runs.
-// No extra socket is opened per peer.
-func WrapPacketConn(pc net.PacketConn, keys Keys, client bool) net.PacketConn {
+// No extra socket is opened per peer. A future batching socket must still give
+// every QUIC segment its own nonce and must not treat the Prelude as a segment.
+func WrapPacketConn(pc net.PacketConn, keys Keys, client bool) (net.PacketConn, error) {
+	if !keys.Cipher.Valid() {
+		return nil, errInvalidCipher
+	}
+	if !keys.Grade.Valid() {
+		return nil, errInvalidGrade
+	}
 	tx, rx := keys.UDPC2S, keys.UDPS2C
 	if !client {
 		tx, rx = keys.UDPS2C, keys.UDPC2S
 	}
-	return &packetConn{PacketConn: pc, txKey: tx, rxKey: rx, server: !client}
+	var txBlock, rxBlock cipher.Block
+	if keys.Cipher == CipherAES {
+		var err error
+		txBlock, err = aes.NewCipher(tx[:16])
+		if err != nil {
+			return nil, err
+		}
+		rxBlock, err = aes.NewCipher(rx[:16])
+		if err != nil {
+			return nil, err
+		}
+	}
+	c := &packetConn{
+		PacketConn: pc,
+		cipher:     keys.Cipher,
+		grade:      keys.Grade,
+		txKey:      tx,
+		rxKey:      rx,
+		txBlock:    txBlock,
+		rxBlock:    rxBlock,
+		server:     !client,
+	}
+	if err := c.nonces.reseed(); err != nil {
+		return nil, err
+	}
+	if client {
+		policy, err := udpPreludePolicy()
+		if err != nil {
+			return nil, err
+		}
+		prelude, err := generateUDPPrelude(policy)
+		if err != nil {
+			return nil, err
+		}
+		c.prelude = prelude[:]
+	}
+	return c, nil
+}
+
+type udpNonceGen struct {
+	mu        sync.Mutex
+	seed      [32]byte
+	generated uint64
+}
+
+func (g *udpNonceGen) reseed() error {
+	_, err := io.ReadFull(rand.Reader, g.seed[:])
+	if err != nil {
+		return err
+	}
+	g.generated = 0
+	return nil
+}
+
+// next produces one 12-byte UDP nonce using ChaCha20 from a CSPRNG seed,
+// reseeding before the ChaCha20 stream limit, matching Nowhere's UdpNonceGenerator.
+func (g *udpNonceGen) next() ([nonceLen]byte, error) {
+	var nonce [nonceLen]byte
+	var zero [nonceLen]byte
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if chachaStreamLimit-g.generated < nonceLen {
+		if err := g.reseed(); err != nil {
+			return nonce, err
+		}
+	}
+	chacha20.XORKeyStreamAt(nonce[:], nonce[:], &g.seed, &zero, g.generated)
+	g.generated += nonceLen
+	return nonce, nil
+}
+
+// PacketWriter is implemented by the wrapped packet conn. A host that presents
+// a connected UDP socket to quic-go must call it: that stack writes through
+// net.Conn.Write, which would otherwise bypass WriteTo and skip the one-shot
+// UDP prelude a Nowhere 3.5 client sends before its first datagram.
+type PacketWriter interface {
+	net.PacketConn
+	Write(p []byte) (int, error)
 }
 
 type packetConn struct {
 	net.PacketConn
+	cipher  Cipher
+	grade   Grade
 	txKey   [32]byte
 	rxKey   [32]byte
+	txBlock cipher.Block
+	rxBlock cipher.Block
 	server  bool
-	mu      sync.Mutex
+	txMu    sync.Mutex
+	rxMu    sync.Mutex
+	closed  bool
 	readBuf []byte
+	nonces  udpNonceGen
+	// prelude is the one unsent UDP Prelude. Nil after a successful submit
+	// and on server sockets.
+	prelude []byte
 }
 
 // quinnVersions are quinn-proto 0.11.19 DEFAULT_SUPPORTED_VERSIONS, the set
@@ -441,23 +707,129 @@ func supportedQUICPacket(packet []byte) bool {
 	return false
 }
 
+// Write masks one datagram for the connected peer. It exists so a host quic
+// stack that writes through net.Conn.Write still emits the UDP prelude.
+func (c *packetConn) Write(p []byte) (int, error) {
+	addr := net.Addr(nil)
+	if r, ok := c.PacketConn.(interface{ RemoteAddr() net.Addr }); ok {
+		addr = r.RemoteAddr()
+	}
+	if addr == nil {
+		addr = c.PacketConn.LocalAddr()
+	}
+	return c.WriteTo(p, addr)
+}
+
 func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	return writeMasked(c.PacketConn, p, addr, &c.txKey)
+	// The lock covers only the pending Prelude. Holding it across the socket
+	// write deadlocks with ReadFrom, which quic-go runs concurrently.
+	c.txMu.Lock()
+	prelude := c.prelude
+	c.prelude = nil
+	c.txMu.Unlock()
+	if len(prelude) > 0 {
+		n, err := c.PacketConn.WriteTo(prelude, addr)
+		if n < len(prelude) {
+			c.txMu.Lock()
+			if c.prelude == nil {
+				c.prelude = prelude
+			}
+			c.txMu.Unlock()
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			return 0, err
+		}
+	}
+	nonce, err := c.nonces.next()
+	if err != nil {
+		return 0, err
+	}
+	wireLen := nonceLen + len(p)
+	var bp *[]byte
+	var wire []byte
+	if wireLen <= maxPooledUDPMask {
+		bp = udpMaskPool.Get().(*[]byte)
+		defer udpMaskPool.Put(bp)
+		wire = (*bp)[:wireLen]
+	} else {
+		wire = make([]byte, wireLen)
+	}
+	copy(wire, nonce[:])
+	if len(p) > 0 {
+		applyDatagramWithBlock(c.cipher, c.grade, false, &c.txKey, c.txBlock, &nonce, wire[nonceLen:], p)
+	}
+	n, err := c.PacketConn.WriteTo(wire, addr)
+	if n < nonceLen {
+		return 0, err
+	}
+	return n - nonceLen, err
+}
+
+func udpPreludePolicy() (string, error) {
+	return runtime.UDPPreludePolicy()
+}
+
+// generateUDPPrelude builds the independent 12-byte client datagram.
+// fade is 2 printable ASCII, 8 low7, and 2 full8 bytes.
+func generateUDPPrelude(policy string) ([udpPreludeLen]byte, error) {
+	return generateUDPPreludeWith(policy, readEntropy)
+}
+
+func generateUDPPreludeWith(policy string, fill func([]byte) error) ([udpPreludeLen]byte, error) {
+	var out [udpPreludeLen]byte
+	if err := fill(out[:]); err != nil {
+		return out, err
+	}
+	switch policy {
+	case "full8":
+	case "low7":
+		for i := range out {
+			out[i] &= 0x7f
+		}
+	case "fade":
+		for i := 0; i < 2; i++ {
+			printable, err := sampleBelow(out[i], 95, fill)
+			if err != nil {
+				return out, err
+			}
+			out[i] = 0x20 + printable
+		}
+		for i := 2; i < 10; i++ {
+			out[i] &= 0x7f
+		}
+	default:
+		return out, fmt.Errorf("%s must be fade, full8 or low7", runtime.EnvMorphUDPPrelude)
+	}
+	return out, nil
 }
 
 func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cap(c.readBuf) < nonceLen+len(p) {
-		c.readBuf = make([]byte, nonceLen+len(p))
+	need := nonceLen + len(p)
+	c.rxMu.Lock()
+	buf := c.readBuf
+	c.readBuf = nil
+	c.rxMu.Unlock()
+	if cap(buf) < need {
+		buf = make([]byte, need)
 	}
-	buf := c.readBuf[:nonceLen+len(p)]
+	buf = buf[:need]
+	defer func() {
+		if cap(buf) > maxRetainedUDPBuf {
+			return
+		}
+		c.rxMu.Lock()
+		if !c.closed && cap(c.readBuf) < cap(buf) {
+			c.readBuf = buf
+		}
+		c.rxMu.Unlock()
+	}()
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(buf)
 		if err != nil {
 			return 0, addr, err
 		}
-		n, ok := unmaskDatagram(p, buf[:n], &c.rxKey, c.server)
+		n, ok := unmaskDatagram(p, buf[:n], c.cipher, c.grade, &c.rxKey, c.rxBlock, c.server)
 		if !ok {
 			continue
 		}
@@ -465,45 +837,26 @@ func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func writeMasked(conn interface {
-	WriteTo([]byte, net.Addr) (int, error)
-}, p []byte, addr net.Addr, key *[32]byte) (int, error) {
-	wire, err := maskDatagram(p, key)
-	if err != nil {
-		return 0, err
-	}
-	n, err := conn.WriteTo(wire, addr)
-	if n < nonceLen {
-		return 0, err
-	}
-	return n - nonceLen, err
-}
-
-func maskDatagram(p []byte, key *[32]byte) ([]byte, error) {
-	var nonce [nonceLen]byte
-	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, nonceLen+len(p))
-	copy(buf, nonce[:])
-	if len(p) > 0 {
-		chacha20.XORKeyStreamAt(buf[nonceLen:], p, key, &nonce, 0)
-	}
-	return buf, nil
+func (c *packetConn) Close() error {
+	c.rxMu.Lock()
+	c.closed = true
+	c.readBuf = nil
+	c.rxMu.Unlock()
+	return c.PacketConn.Close()
 }
 
 // unmaskDatagram decrypts one datagram into p. ok is false when a server drops
 // the datagram, or when it carried no payload. n is the plaintext length.
 // The decrypted bytes temporarily overwrite the ciphertext in wire, which the
 // caller does not reuse.
-func unmaskDatagram(p, wire []byte, key *[32]byte, server bool) (int, bool) {
+func unmaskDatagram(p, wire []byte, c Cipher, g Grade, key *[32]byte, block cipher.Block, server bool) (int, bool) {
 	if len(wire) <= nonceLen {
 		return 0, false
 	}
 	var nonce [nonceLen]byte
 	copy(nonce[:], wire[:nonceLen])
 	payload := wire[nonceLen:]
-	chacha20.XORKeyStreamAt(payload, payload, key, &nonce, 0)
+	applyDatagramWithBlock(c, g, true, key, block, &nonce, payload, payload)
 	if server && !supportedQUICPacket(payload) {
 		return 0, false
 	}

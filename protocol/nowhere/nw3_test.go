@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/nowhere/core/morph"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -72,6 +73,42 @@ func TestNowhereV3Net(t *testing.T) {
 	require.ErrorContains(t, err, "net must be tcp or udp")
 }
 
+func TestNowhereV3MorphCipherAndGrade(t *testing.T) {
+	t.Parallel()
+	cipher, err := nowhereV3MorphCipher("")
+	require.NoError(t, err)
+	require.Equal(t, morph.CipherChaCha, cipher)
+	cipher, err = nowhereV3MorphCipher("aes")
+	require.NoError(t, err)
+	require.Equal(t, morph.CipherAES, cipher)
+	_, err = nowhereV3MorphCipher("AES")
+	require.Error(t, err)
+
+	grade, err := nowhereV3MorphGrade("")
+	require.NoError(t, err)
+	require.Equal(t, morph.GradeFull, grade)
+	grade, err = nowhereV3MorphGrade("core")
+	require.NoError(t, err)
+	require.Equal(t, morph.GradeCore, grade)
+	_, err = nowhereV3MorphGrade("Full")
+	require.Error(t, err)
+
+	// The long-term key schedule does not depend on the cipher or grade; both
+	// travel beside it as fields, and an unknown value must be rejected.
+	aesCore, err := nowhereV3MorphKeys(testNw3Key, morph.CipherAES, morph.GradeCore, true)
+	require.NoError(t, err)
+	require.Equal(t, morph.CipherAES, aesCore.Cipher)
+	require.Equal(t, morph.GradeCore, aesCore.Grade)
+	chachaFull, err := nowhereV3MorphKeys(testNw3Key, morph.CipherChaCha, morph.GradeFull, true)
+	require.NoError(t, err)
+	require.Equal(t, chachaFull.UDPC2S, aesCore.UDPC2S)
+	require.Equal(t, morph.CipherChaCha, chachaFull.Cipher)
+	require.Equal(t, morph.GradeFull, chachaFull.Grade)
+	disabled, err := nowhereV3MorphKeys(testNw3Key, morph.CipherChaCha, morph.GradeFull, false)
+	require.NoError(t, err)
+	require.Nil(t, disabled)
+}
+
 func TestValidateNowhereNw2RejectsNowhere3Fields(t *testing.T) {
 	t.Parallel()
 	require.ErrorContains(t, validateNowhereNw2OutboundOptions(&option.NowhereOutboundOptions{
@@ -84,7 +121,143 @@ func TestValidateNowhereNw2RejectsNowhere3Fields(t *testing.T) {
 	require.ErrorContains(t, validateNowhereNw2InboundOptions(&option.NowhereInboundOptions{
 		Egress: true,
 	}), "egress is a Nowhere 3 field")
+	require.ErrorContains(t, validateNowhereNw2InboundOptions(&option.NowhereInboundOptions{
+		Cipher: "aes",
+	}), "cipher is a Nowhere 3 field")
+	require.ErrorContains(t, validateNowhereNw2InboundOptions(&option.NowhereInboundOptions{
+		Grade: "core",
+	}), "grade is a Nowhere 3 field")
+	require.ErrorContains(t, validateNowhereNw2OutboundOptions(&option.NowhereOutboundOptions{
+		Cipher: "aes",
+	}), "cipher is a Nowhere 3 field")
+	require.ErrorContains(t, validateNowhereNw2OutboundOptions(&option.NowhereOutboundOptions{
+		Grade: "core",
+	}), "grade is a Nowhere 3 field")
 	require.NoError(t, validateNowhereNw2InboundOptions(&option.NowhereInboundOptions{}))
+}
+
+func TestNw3TargetFromSocksaddr(t *testing.T) {
+	t.Parallel()
+	domainTarget, err := nw3TargetFromSocksaddr(M.ParseSocksaddr("example.com:443"))
+	require.NoError(t, err)
+	require.False(t, domainTarget.IsIP())
+	require.Equal(t, "example.com", domainTarget.Host)
+	require.Equal(t, uint16(443), domainTarget.Port)
+	require.Equal(t, "example.com:443", domainTarget.HostPort())
+
+	ipTarget, err := nw3TargetFromSocksaddr(M.ParseSocksaddr("127.0.0.1:8080"))
+	require.NoError(t, err)
+	require.True(t, ipTarget.IsIP())
+	require.Equal(t, netip.MustParseAddr("127.0.0.1"), ipTarget.Addr)
+	require.Equal(t, uint16(8080), ipTarget.Port)
+}
+
+func TestNowhereV3ValidatesCipherAndGradeWhenMorphDisabled(t *testing.T) {
+	t.Parallel()
+	_, certPEM, keyPEM := chainTestKeyPair(t)
+	morphOff := false
+
+	_, err := NewInbound(context.Background(), &nw3TestRouter{}, log.NewNOPFactory().Logger(), "nw3-in", option.NowhereInboundOptions{
+		ListenOptions: option.ListenOptions{
+			Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+			ListenPort: chainTestFreePort(t),
+		},
+		Password: testNw3Key,
+		Morph:    &morphOff,
+		Cipher:   "invalid",
+		InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
+			TLS: &option.InboundTLSOptions{
+				Enabled:     true,
+				Certificate: badoption.Listable[string]{string(certPEM)},
+				Key:         badoption.Listable[string]{string(keyPEM)},
+			},
+		},
+	})
+	require.Error(t, err)
+
+	_, err = NewOutbound(context.Background(), &nw3TestRouter{}, log.NewNOPFactory().Logger(), "nw3-out", option.NowhereOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Morph:         &morphOff,
+		Grade:         "invalid",
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+		},
+	})
+	require.Error(t, err)
+
+	_, err = NewEgressInbound(context.Background(), &nw3TestRouter{}, log.NewNOPFactory().Logger(), "nw3-egress", option.NowhereEgressInboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetTCP,
+		Morph:         &morphOff,
+		Grade:         "invalid",
+		Insecure:      true,
+	})
+	require.Error(t, err)
+}
+
+func TestNowhereV3CarrierScopedPreludeEnvValidation(t *testing.T) {
+	t.Setenv("NOW_MORPH_TCP_PRELUDE", "bogus")
+	t.Setenv("NOW_MORPH_UDP_PRELUDE", "fade")
+
+	_, err := NewOutbound(context.Background(), &nw3TestRouter{}, log.NewNOPFactory().Logger(), "nw3-tcp-out", option.NowhereOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetTCP,
+		Morph:         common.Ptr(true),
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+		},
+	})
+	require.Error(t, err)
+
+	_, err = NewEgressInbound(context.Background(), &nw3TestRouter{}, log.NewNOPFactory().Logger(), "nw3-tcp-egress", option.NowhereEgressInboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetTCP,
+		Morph:         common.Ptr(true),
+		Insecure:      true,
+	})
+	require.Error(t, err)
+
+	// When morph is disabled, invalid TCP prelude env is ignored.
+	outOff, err := NewOutbound(context.Background(), &nw3TestRouter{}, log.NewNOPFactory().Logger(), "nw3-tcp-off", option.NowhereOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 2080},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetTCP,
+		Morph:         common.Ptr(false),
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, outOff.(*OutboundV3).Close())
+}
+
+func TestPacketPipeCloseDrainsAndRejectsWrites(t *testing.T) {
+	t.Parallel()
+	p := newPacketPipe()
+	c := p.netConn()
+	_, err := c.Write([]byte("queued-up"))
+	require.NoError(t, err)
+	b := buf.NewSize(16)
+	_, err = b.Write([]byte("queued-down"))
+	require.NoError(t, err)
+	require.NoError(t, p.WritePacket(b, M.Socksaddr{}))
+	require.Equal(t, 1, len(p.in))
+	require.Equal(t, 1, len(p.out))
+
+	require.NoError(t, p.Close())
+	require.Equal(t, 0, len(p.in))
+	require.Equal(t, 0, len(p.out))
+
+	_, err = c.Write([]byte("after-close"))
+	require.ErrorIs(t, err, net.ErrClosed)
+	b2 := buf.NewSize(16)
+	_, err = b2.Write([]byte("after-close"))
+	require.NoError(t, err)
+	require.ErrorIs(t, p.WritePacket(b2, M.Socksaddr{}), net.ErrClosed)
 }
 
 func TestValidateNowhereV3InboundOptions(t *testing.T) {
@@ -161,14 +334,15 @@ func TestNewInboundV3RejectsUnsupportedFields(t *testing.T) {
 		}
 	}
 	for name, mutate := range map[string]func(*option.NowhereInboundOptions){
-		"net":           func(o *option.NowhereInboundOptions) { o.Net = "ws" },
-		"key":           func(o *option.NowhereInboundOptions) { o.Password = "xyz" },
-		"key-length":    func(o *option.NowhereInboundOptions) { o.Password = "0123456789abcdef0123456789abcdef01234567" },
-		"next":          func(o *option.NowhereInboundOptions) { o.Next = &option.NowhereNextOptions{} },
-		"max-unauth":    func(o *option.NowhereInboundOptions) { o.MaxUnauthenticatedConnections = common.Ptr(1) },
-		"network":       func(o *option.NowhereInboundOptions) { o.Network = option.NetworkList(N.NetworkUDP) },
-		"egress-on-tcp": func(o *option.NowhereInboundOptions) { o.Egress = true },
-		"tls-version":   func(o *option.NowhereInboundOptions) { o.TLS.MinVersion = "1.2" },
+		"net":         func(o *option.NowhereInboundOptions) { o.Net = "ws" },
+		"key":         func(o *option.NowhereInboundOptions) { o.Password = "xyz" },
+		"key-length":  func(o *option.NowhereInboundOptions) { o.Password = "0123456789abcdef0123456789abcdef01234567" },
+		"next":        func(o *option.NowhereInboundOptions) { o.Next = &option.NowhereNextOptions{} },
+		"max-unauth":  func(o *option.NowhereInboundOptions) { o.MaxUnauthenticatedConnections = common.Ptr(1) },
+		"network":     func(o *option.NowhereInboundOptions) { o.Network = option.NetworkList(N.NetworkUDP) },
+		"cipher":      func(o *option.NowhereInboundOptions) { o.Cipher = "AES" },
+		"grade":       func(o *option.NowhereInboundOptions) { o.Grade = "full-mask" },
+		"tls-version": func(o *option.NowhereInboundOptions) { o.TLS.MinVersion = "1.2" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -203,6 +377,8 @@ func TestNewOutboundV3RejectsUnsupportedFields(t *testing.T) {
 		"prewarm":        func(o *option.NowhereOutboundOptions) { o.PrewarmOnStart = true },
 		"max-concurrent": func(o *option.NowhereOutboundOptions) { o.MaxConcurrentDials = common.Ptr(1) },
 		"warm-backoff":   func(o *option.NowhereOutboundOptions) { o.WarmBackoffInitial = badoption.Duration(time.Second) },
+		"cipher":         func(o *option.NowhereOutboundOptions) { o.Cipher = "AES" },
+		"grade":          func(o *option.NowhereOutboundOptions) { o.Grade = "full-mask" },
 		"tls-missing":    func(o *option.NowhereOutboundOptions) { o.TLS = nil },
 		"tls-reality": func(o *option.NowhereOutboundOptions) {
 			o.TLS.Reality = &option.OutboundRealityOptions{}
@@ -360,6 +536,70 @@ func TestNowhereV3TCPForwarding(t *testing.T) {
 
 	require.Equal(t, int64(1), router.tcpFlows.Load())
 	require.Equal(t, int64(1), router.udpFlows.Load())
+}
+
+// TestNowhereV3MorphCipherGradeForwarding runs the TCP endpoint pair with the
+// Nowhere 3.5 AES cipher and core grade: both ends must derive the same keys
+// from the options, so the flow over Morph still round-trips.
+func TestNowhereV3MorphCipherGradeForwarding(t *testing.T) {
+	t.Parallel()
+	logger := log.NewNOPFactory().Logger()
+	_, certPEM, keyPEM := chainTestKeyPair(t)
+	echo := startChainTestEcho(t)
+	router := &nw3TestRouter{target: echo}
+	listenPort := chainTestFreePort(t)
+
+	server, err := NewInbound(context.Background(), router, logger, "nw3-server", option.NowhereInboundOptions{
+		ListenOptions: option.ListenOptions{
+			Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+			ListenPort: listenPort,
+		},
+		Password: testNw3Key,
+		Net:      nowhereV3NetTCP,
+		Morph:    common.Ptr(true),
+		Cipher:   "aes",
+		Grade:    "core",
+		InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
+			TLS: &option.InboundTLSOptions{
+				Enabled:     true,
+				Certificate: badoption.Listable[string]{string(certPEM)},
+				Key:         badoption.Listable[string]{string(keyPEM)},
+			},
+		},
+	})
+	require.NoError(t, err)
+	serverInbound := server.(*InboundV3)
+	require.NoError(t, serverInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = serverInbound.Close() })
+
+	client, err := NewOutbound(context.Background(), router, logger, "nw3-client", option.NowhereOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetTCP,
+		Morph:         common.Ptr(true),
+		Cipher:        "aes",
+		Grade:         "core",
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+		},
+	})
+	require.NoError(t, err)
+	clientOutbound := client.(*OutboundV3)
+	t.Cleanup(func() { _ = clientOutbound.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := client.DialContext(ctx, N.NetworkTCP, echo)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	payload := []byte("nw3-aes-core")
+	_, err = conn.Write(payload)
+	require.NoError(t, err)
+	reply := make([]byte, len(payload))
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(t, err)
+	require.Equal(t, payload, reply)
+	require.NoError(t, conn.Close())
 }
 
 // TestOutboundV3InterfaceUpdatedKeepsDialing guards the v3 outbound against the

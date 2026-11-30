@@ -430,5 +430,10 @@ func targetFromSocksaddr(destination M.Socksaddr) (wire.Target, error) {
 	return wire.NewIPTarget(destination.Addr, destination.Port)
 }
 
-var _ tcptls.TCPDialer = (*socksaddrDialer)(nil)
-var _ tcptls.TLSDialer = (*singTLSDialer)(nil)
+var (
+	_ adapter.Outbound                = (*Outbound)(nil)
+	_ adapter.Lifecycle               = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ tcptls.TCPDialer                = (*socksaddrDialer)(nil)
+	_ tcptls.TLSDialer                = (*singTLSDialer)(nil)
+)

@@ -28,6 +28,6 @@ func dialNowhereV3QUICCarrier(ctx context.Context, dialer N.Dialer, destination 
 	return nil, C.ErrQUICNotIncluded
 }
 
-func listenNowhereV3QUIC(ctx context.Context, packetConn net.PacketConn, tlsConfig *tls.Config, quicOptions option.QUICOptions, congestionControl quicsettings.CongestionControl) (qio.Listener, error) {
+func listenNowhereV3QUIC(ctx context.Context, packetConn net.PacketConn, tlsConfig *tls.Config, quicOptions option.QUICOptions, congestionControl quicsettings.CongestionControl, morphOn bool) (qio.Listener, error) {
 	return nil, C.ErrQUICNotIncluded
 }

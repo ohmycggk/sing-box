@@ -35,6 +35,8 @@ type InboundV3 struct {
 	tlsConfig         *tls.Config
 	net               string
 	morph             bool
+	morphCipher       morph.Cipher
+	morphGrade        morph.Grade
 	quicOptions       option.QUICOptions
 	congestionControl quicsettings.CongestionControl
 
@@ -60,16 +62,27 @@ func NewInboundV3(ctx context.Context, router adapter.Router, logger log.Context
 	if err != nil {
 		return nil, err
 	}
+	if transport == nowhereV3NetUDP && !quicIncluded {
+		return nil, C.ErrQUICNotIncluded
+	}
 	if err := validateNowhereV3InboundNetworks(&options, transport); err != nil {
 		return nil, err
 	}
-	// The Egress registration handshake only exists on the QUIC transport, so an
-	// exit bridge cannot be served over the TCP transport.
-	if options.Egress && transport != nowhereV3NetUDP {
-		return nil, E.New("nowhere: egress mode requires net udp")
-	}
+	// Since Nowhere 3.3 an exit bridge accepts Egress registrations on both
+	// carriers: QUIC registrations stay in a FIFO and serve many flows, TLS
+	// registrations carry exactly one flow.
 	if err := wire.ValidateServiceKey(options.Password); err != nil {
 		return nil, E.Cause(err, "nowhere: portal key")
+	}
+	// Cipher and grade are Nowhere 3.5 Morph fields. They are validated even
+	// when morph is off, so a typo cannot hide until Morph is enabled.
+	morphCipher, err := nowhereV3MorphCipher(options.Cipher)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: cipher")
+	}
+	morphGrade, err := nowhereV3MorphGrade(options.Grade)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: grade")
 	}
 	congestionControl, err := quicsettings.ParseCongestionControl(options.QUICCongestionControl)
 	if err != nil {
@@ -83,12 +96,16 @@ func NewInboundV3(ctx context.Context, router adapter.Router, logger log.Context
 	if !options.Egress {
 		upstream = newRouterNw3Upstream(tag, C.TypeNowhere, options.ListenOptions.Detour, router)
 	}
+	morphEnabled := resolveNowhereMorph(options.Morph, nowhereStackNw3)
 	portalServer, err := portal.New(portal.Config{
-		SharedKey: options.Password,
-		Morph:     resolveNowhereMorph(options.Morph, nowhereStackNw3),
-		TLS:       tlsConfig,
-		Upstream:  upstream,
-		Egress:    options.Egress,
+		SharedKey:        options.Password,
+		Morph:            morphEnabled,
+		MorphCipher:      morphCipher,
+		MorphGrade:       morphGrade,
+		TLS:              tlsConfig,
+		Upstream:         upstream,
+		Egress:           options.Egress,
+		DatagramOverhead: nowhereV3DatagramOverhead(morphEnabled, transport),
 	})
 	if err != nil {
 		return nil, err
@@ -105,7 +122,9 @@ func NewInboundV3(ctx context.Context, router adapter.Router, logger log.Context
 		portal:            portalServer,
 		tlsConfig:         tlsConfig,
 		net:               transport,
-		morph:             resolveNowhereMorph(options.Morph, nowhereStackNw3),
+		morph:             morphEnabled,
+		morphCipher:       morphCipher,
+		morphGrade:        morphGrade,
 		quicOptions:       options.QUICOptions,
 		congestionControl: congestionControl,
 		listener: listener.New(listener.Options{
@@ -183,9 +202,27 @@ func (h *InboundV3) serve(serveCtx context.Context, serveDone chan struct{}) err
 	h.packetConn = packetConn
 	h.lifecycleMu.Unlock()
 	if h.morph {
-		packetConn = morph.WrapPacketConn(packetConn, nowhereV3MorphKeys(h.sharedKey), false)
+		morphKeys, keysErr := nowhereV3MorphKeys(h.sharedKey, h.morphCipher, h.morphGrade, true)
+		if keysErr != nil {
+			_ = packetConn.Close()
+			h.lifecycleMu.Lock()
+			h.packetConn = nil
+			h.lifecycleMu.Unlock()
+			close(serveDone)
+			return keysErr
+		}
+		wrapped, wrapErr := morph.WrapPacketConn(packetConn, *morphKeys, false)
+		if wrapErr != nil {
+			_ = packetConn.Close()
+			h.lifecycleMu.Lock()
+			h.packetConn = nil
+			h.lifecycleMu.Unlock()
+			close(serveDone)
+			return wrapErr
+		}
+		packetConn = wrapped
 	}
-	quicListener, err := listenNowhereV3QUIC(serveCtx, packetConn, h.tlsConfig, h.quicOptions, h.congestionControl)
+	quicListener, err := listenNowhereV3QUIC(serveCtx, packetConn, h.tlsConfig, h.quicOptions, h.congestionControl, h.morph)
 	if err != nil {
 		_ = packetConn.Close()
 		h.lifecycleMu.Lock()

@@ -14,8 +14,10 @@ import (
 
 	"github.com/sagernet/sing-box/protocol/nowhere/core/dgram"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/flowio"
+	"github.com/sagernet/sing-box/protocol/nowhere/core/internal/bufpool"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/morph"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/qio"
+	"github.com/sagernet/sing-box/protocol/nowhere/core/runtime"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/wire"
 )
 
@@ -24,26 +26,35 @@ import (
 type Config struct {
 	SharedKey    string
 	Morph        bool
+	MorphCipher  morph.Cipher
+	MorphGrade   morph.Grade
 	PortalAddr   string
 	TLS          *tls.Config
 	DialTCP      func(ctx context.Context, addr string) (net.Conn, error)
 	DialQUIC     func(ctx context.Context) (qio.Conn, error)
 	UploadMbps   int
 	DownloadMbps int
+	// DatagramOverhead is subtracted from the QUIC datagram size. Morph UDP
+	// uses 12 for the unmasked nonce so the prefix counts toward the path MTU.
+	DatagramOverhead int
 }
 
 // Client opens TCP and UDP flows.
 type Client struct {
-	creds  *wire.Credentials
-	keys   *morph.Keys
-	cfg    Config
-	up     *flowio.Limiter
-	down   *flowio.Limiter
-	mu     sync.Mutex
-	quic   qio.Conn
-	router *dgram.Router
-	used0  bool
-	cancel context.CancelFunc
+	creds    *wire.Credentials
+	keys     *morph.Keys
+	cfg      Config
+	rt       runtime.Settings
+	up       *flowio.Limiter
+	down     *flowio.Limiter
+	mu       sync.Mutex
+	auth     sync.Cond
+	quic     qio.Conn
+	router   *dgram.Router
+	used0    bool
+	opening  bool
+	draining bool
+	cancel   context.CancelFunc
 }
 
 // New validates the shared key and carrier selection.
@@ -51,9 +62,11 @@ func New(cfg Config) (*Client, error) {
 	if err := wire.ValidateServiceKey(cfg.SharedKey); err != nil {
 		return nil, err
 	}
-	creds, err := wire.NewCredentials(cfg.SharedKey)
-	if err != nil {
-		return nil, err
+	if !cfg.MorphCipher.Valid() {
+		return nil, errors.New("cipher must be chacha or aes")
+	}
+	if !cfg.MorphGrade.Valid() {
+		return nil, errors.New("grade must be full or core")
 	}
 	if cfg.DialQUIC != nil {
 		if cfg.DialTCP != nil {
@@ -62,9 +75,25 @@ func New(cfg Config) (*Client, error) {
 	} else if cfg.DialTCP == nil || cfg.TLS == nil {
 		return nil, errors.New("nw3: vector requires exactly one carrier")
 	}
-	c := &Client{creds: creds, cfg: cfg, up: flowio.NewMbps(cfg.UploadMbps), down: flowio.NewMbps(cfg.DownloadMbps)}
+	creds, err := wire.NewCredentials(cfg.SharedKey)
+	if err != nil {
+		return nil, err
+	}
+	rt, err := runtime.Load(cfg.SharedKey, cfg.Morph && cfg.DialQUIC != nil)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Morph && cfg.DialTCP != nil {
+		if err := morph.ValidateTCPPreludeEnv(); err != nil {
+			return nil, err
+		}
+	}
+	c := &Client{creds: creds, cfg: cfg, rt: rt, up: flowio.NewMbps(cfg.UploadMbps), down: flowio.NewMbps(cfg.DownloadMbps)}
 	if cfg.Morph {
-		keys := morph.Derive([]byte(cfg.SharedKey))
+		keys, err := morph.DeriveWithOptions([]byte(cfg.SharedKey), cfg.MorphCipher, cfg.MorphGrade)
+		if err != nil {
+			return nil, err
+		}
 		c.keys = &keys
 	}
 	if cfg.TLS != nil {
@@ -94,6 +123,10 @@ func (c *Client) Close() error {
 	conn := c.quic
 	cancel := c.cancel
 	c.quic = nil
+	c.router = nil
+	c.cancel = nil
+	c.used0 = false
+	c.draining = false
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -167,13 +200,55 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 	if err != nil {
 		return nil, err
 	}
+	// A UDP flow needs DATAGRAM support; fail before opening a stream rather
+	// than falling back to another carrier. Core forbids that fallback.
+	if kind == wire.FlowUDP && conn.MaxDatagramSize() <= 0 {
+		return nil, errors.New("nw3: portal does not support UDP DATAGRAMs")
+	}
+	// The first OpenStream is the authentication stream and must be stream 0.
+	// Later flows wait until that open has an id, so AuthFrame cannot land on
+	// another stream. A failed open does not consume the flag. The wait also
+	// ends when the caller's context does, so a cancelled opener cannot pin
+	// every later flow.
 	c.mu.Lock()
+	if c.auth.L == nil {
+		c.auth.L = &c.mu
+	}
+	stop := context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		c.auth.Broadcast()
+		c.mu.Unlock()
+	})
+	defer stop()
+	for c.opening && ctx.Err() == nil {
+		c.auth.Wait()
+	}
+	if ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil, ctx.Err()
+	}
 	first := !c.used0
-	c.used0 = true
+	if first {
+		c.opening = true
+	}
 	c.mu.Unlock()
 	st, err := conn.OpenStream(ctx)
+	if first {
+		c.mu.Lock()
+		c.opening = false
+		if err == nil && st.ID() == 0 {
+			c.used0 = true
+		}
+		c.auth.Broadcast()
+		c.mu.Unlock()
+	}
 	if err != nil {
 		return nil, err
+	}
+	if first && st.ID() != 0 {
+		_ = st.Close()
+		c.failSessionIf(conn)
+		return nil, errors.New("nw3: authentication stream was not stream 0")
 	}
 	if first {
 		exp, err := connExporter(conn)
@@ -194,6 +269,7 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 	result, err := wire.ReadSetupResult(br)
 	if err != nil {
 		_ = st.Close()
+		c.failSessionIf(conn)
 		return nil, err
 	}
 	if result != wire.SetupReady {
@@ -207,6 +283,9 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 	id, err := wire.UDPFlowID(st.ID(), false)
 	if err != nil {
 		_ = st.Close()
+		// Derived ids are exhausted. Stop this session after a bounded drain
+		// and let the next open dial a new one. There is no exhaustion frame.
+		c.startDrain(conn, runtime.DefaultShutdownTimeout)
 		return nil, err
 	}
 	flow := router.Register(id)
@@ -220,11 +299,72 @@ func (c *Client) openQUIC(ctx context.Context, kind wire.FlowKind, target wire.T
 	return &limitedConn{Conn: pc, up: c.up, down: c.down}, nil
 }
 
+// startDrain stops admitting on conn, waits out a bounded drain (or early
+// connection close), then drops conn without affecting any replacement session.
+func (c *Client) startDrain(conn qio.Conn, bound time.Duration) {
+	c.mu.Lock()
+	if c.quic != conn || c.draining {
+		c.mu.Unlock()
+		return
+	}
+	c.draining = true
+	c.mu.Unlock()
+	go func() {
+		timer := time.NewTimer(bound)
+		defer timer.Stop()
+		select {
+		case <-conn.Context().Done():
+		case <-timer.C:
+		}
+		c.failSessionIf(conn)
+	}()
+}
+
+// failSessionIf drops the active QUIC session when it matches target (or
+// unconditionally when target is nil) so the next open dials a fresh one.
+func (c *Client) failSessionIf(target qio.Conn) {
+	c.mu.Lock()
+	if target != nil && c.quic != target {
+		c.mu.Unlock()
+		return
+	}
+	conn := c.quic
+	cancel := c.cancel
+	c.quic = nil
+	c.router = nil
+	c.cancel = nil
+	c.used0 = false
+	c.draining = false
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		_ = conn.CloseWithError(0, "session")
+	}
+}
+
 func (c *Client) session(ctx context.Context) (qio.Conn, *dgram.Router, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.quic != nil && c.draining {
+		return nil, nil, errors.New("nw3: session draining")
+	}
 	if c.quic != nil {
-		return c.quic, c.router, nil
+		select {
+		case <-c.quic.Context().Done():
+			if c.cancel != nil {
+				c.cancel()
+			}
+			_ = c.quic.CloseWithError(0, "idle")
+			c.quic = nil
+			c.router = nil
+			c.cancel = nil
+			c.used0 = false
+			c.draining = false
+		default:
+			return c.quic, c.router, nil
+		}
 	}
 	conn, err := c.cfg.DialQUIC(ctx)
 	if err != nil {
@@ -235,7 +375,8 @@ func (c *Client) session(ctx context.Context) (qio.Conn, *dgram.Router, error) {
 		return nil, nil, errors.New("nw3: QUIC handshake rejected")
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	router := dgram.NewRouter(conn)
+	router := dgram.NewRouter(conn, c.rt.QUICUDPQueue)
+	router.SetOverhead(c.cfg.DatagramOverhead)
 	go router.Run(runCtx)
 	c.quic = conn
 	c.router = router
@@ -305,7 +446,9 @@ func (c *limitedConn) Write(p []byte) (int, error) {
 type uotConn struct{ net.Conn }
 
 func (c *uotConn) Read(p []byte) (int, error) {
-	pkt, err := wire.ReadUoT(c.Conn)
+	bp := bufpool.GetUDP()
+	defer bufpool.PutUDP(bp)
+	pkt, err := wire.ReadUoTInto(c.Conn, *bp)
 	if err != nil {
 		return 0, err
 	}
@@ -330,8 +473,11 @@ func (c *udpConn) Write(p []byte) (int, error) {
 	n, err := c.PacketConn.Write(p)
 	return n, err
 }
+
 func (c *udpConn) Close() error {
 	_ = c.PacketConn.Close()
+	// FIN the control stream before cancelling its read. CLOSE is only a hint.
+	_ = c.st.CloseWrite()
 	_ = c.st.Close()
 	return nil
 }

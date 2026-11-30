@@ -96,10 +96,91 @@ func TestNowhereV3QUICForwarding(t *testing.T) {
 	require.Equal(t, int64(1), router.udpFlows.Load())
 }
 
-// TestNowhereV3EgressRegistration covers the exit bridge: a Portal in egress
-// mode forwards authenticated flows to the single registered Egress client, a
-// second Egress is told the exit is busy and keeps retrying without preempting
-// the owner, and after the owner drops the waiting Egress takes over.
+// TestNowhereV3QUICMorphCipherGradeForwarding runs a full Nowhere 3.5 QUIC
+// endpoint pair with Morph AES-128-CTR and Core grade: both TCP streams and UDP
+// datagrams round-trip through the sealed UDP socket.
+func TestNowhereV3QUICMorphCipherGradeForwarding(t *testing.T) {
+	t.Parallel()
+	logger := log.NewNOPFactory().Logger()
+	_, certPEM, keyPEM := chainTestKeyPair(t)
+	echo := startChainTestEcho(t)
+	router := &nw3TestRouter{target: echo}
+	listenPort := chainTestFreePort(t)
+
+	server, err := NewInbound(context.Background(), router, logger, "nw3-quic-aes-core-server", option.NowhereInboundOptions{
+		ListenOptions: option.ListenOptions{
+			Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+			ListenPort: listenPort,
+		},
+		Password: testNw3Key,
+		Net:      nowhereV3NetUDP,
+		Network:  option.NetworkList(N.NetworkUDP),
+		Morph:    common.Ptr(true),
+		Cipher:   "aes",
+		Grade:    "core",
+		InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
+			TLS: &option.InboundTLSOptions{
+				Enabled:     true,
+				Certificate: badoption.Listable[string]{string(certPEM)},
+				Key:         badoption.Listable[string]{string(keyPEM)},
+			},
+		},
+	})
+	require.NoError(t, err)
+	serverInbound := server.(*InboundV3)
+	require.NoError(t, serverInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = serverInbound.Close() })
+
+	client, err := NewOutbound(context.Background(), router, logger, "nw3-quic-aes-core-client", option.NowhereOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
+		Password:      testNw3Key,
+		Net:           nowhereV3NetUDP,
+		Morph:         common.Ptr(true),
+		Cipher:        "aes",
+		Grade:         "core",
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true},
+		},
+	})
+	require.NoError(t, err)
+	clientOutbound := client.(*OutboundV3)
+	t.Cleanup(func() { _ = clientOutbound.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	conn, err := clientOutbound.DialContext(ctx, N.NetworkTCP, echo)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	payload := []byte("nw3-quic-aes-core-tcp")
+	_, err = conn.Write(payload)
+	require.NoError(t, err)
+	reply := make([]byte, len(payload))
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(t, err)
+	require.Equal(t, payload, reply)
+	require.NoError(t, conn.Close())
+
+	packetConn, err := clientOutbound.ListenPacket(ctx, echo)
+	require.NoError(t, err)
+	require.NoError(t, packetConn.SetDeadline(time.Now().Add(5*time.Second)))
+	udpPayload := []byte("nw3-quic-aes-core-udp")
+	_, err = packetConn.WriteTo(udpPayload, echo.UDPAddr())
+	require.NoError(t, err)
+	udpReply := make([]byte, len(udpPayload)+1)
+	n, _, err := packetConn.ReadFrom(udpReply)
+	require.NoError(t, err)
+	require.Equal(t, udpPayload, udpReply[:n])
+	_ = packetConn.Close()
+
+	require.Equal(t, int64(1), router.tcpFlows.Load())
+	require.Equal(t, int64(1), router.udpFlows.Load())
+}
+
+// TestNowhereV3EgressRegistration covers the Nowhere 3.3+ multi-exit FIFO on
+// QUIC: a Portal in egress mode keeps registered exits in one FIFO, returns a
+// QUIC exit to the tail after each flow so multiple exits share traffic, and
+// continues serving on the remaining exit after the primary drops.
 func TestNowhereV3EgressRegistration(t *testing.T) {
 	t.Parallel()
 	logger := log.NewNOPFactory().Logger()
@@ -153,17 +234,17 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 	require.NoError(t, primaryEgress.Start(adapter.StartStateStart, nil))
 	t.Cleanup(func() { _ = primaryEgress.Close() })
 
-	// The primary exit registers asynchronously; flows succeed once it owns the
-	// Portal. Registration has no success signal, so poll the data path.
+	// The primary exit registers asynchronously; flows succeed once it is in
+	// the Portal's FIFO. Registration has no success signal, so poll the data
+	// path.
 	require.Eventually(t, func() bool {
 		return nw3EgressFlowWorks(t, clientOutbound, echo)
 	}, 15*time.Second, 100*time.Millisecond)
 	require.Equal(t, int64(1), primaryRouter.tcpFlows.Load())
 	require.Equal(t, int64(0), secondaryRouter.tcpFlows.Load())
 
-	// A second Egress is rejected with ErrBusy and keeps retrying. Give it more
-	// than two reconnect cycles, then prove the owner still serves every flow
-	// and the challenger never routed anything.
+	// A second QUIC Egress registers at the tail of the same FIFO; subsequent
+	// flows rotate across both exits.
 	secondary, err := NewEgressInbound(context.Background(), secondaryRouter, logger, "nw3-egress-secondary", option.NowhereEgressInboundOptions{
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
 		Password:      testNw3Key,
@@ -173,18 +254,18 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 	secondaryEgress := secondary.(*EgressInbound)
 	require.NoError(t, secondaryEgress.Start(adapter.StartStateStart, nil))
 	t.Cleanup(func() { _ = secondaryEgress.Close() })
-	time.Sleep(2*nowhereEgressReconnectDelay + time.Second)
-	require.True(t, nw3EgressFlowWorks(t, clientOutbound, echo))
-	require.Equal(t, int64(2), primaryRouter.tcpFlows.Load())
-	require.Equal(t, int64(0), secondaryRouter.tcpFlows.Load())
+	require.Eventually(t, func() bool {
+		return nw3EgressFlowWorks(t, clientOutbound, echo) && secondaryRouter.tcpFlows.Load() > 0
+	}, 15*time.Second, 100*time.Millisecond)
+	require.GreaterOrEqual(t, primaryRouter.tcpFlows.Load(), int64(1))
+	require.GreaterOrEqual(t, secondaryRouter.tcpFlows.Load(), int64(1))
 
-	// Dropping the owner releases the exit; the waiting Egress reconnects and
-	// takes over within one cooldown.
+	// Dropping the primary leaves the secondary serving subsequent flows.
+	before := secondaryRouter.tcpFlows.Load()
 	require.NoError(t, primaryEgress.Close())
 	require.Eventually(t, func() bool {
-		return nw3EgressFlowWorks(t, clientOutbound, echo)
+		return nw3EgressFlowWorks(t, clientOutbound, echo) && secondaryRouter.tcpFlows.Load() > before
 	}, 15*time.Second, 100*time.Millisecond)
-	require.Equal(t, int64(1), secondaryRouter.tcpFlows.Load())
 }
 
 func nw3EgressFlowWorks(t *testing.T, client adapter.Outbound, echo M.Socksaddr) bool {

@@ -1,9 +1,9 @@
 {
   "protocol": "nw3",
-  "upstream_version": "3.1.0",
-  "upstream_commit": "000006531ca60321a02b50d270ab2e22f37701e3",
+  "upstream_version": "3.5.0",
+  "upstream_commit": "000008d143d44688e9ed92363bd7fb1061f2cf06",
   "upstream_path": "Nowhere/src/tests/protocol/vectors.json",
-  "exporter_version": "nowhere-vector-export/5",
+  "exporter_version": "nowhere-vector-export/6",
   "shared_key_text": "0123456789abcdef0123456789abcdef",
   "salt_hex": "ac19b63a0ed76832917590b43802fe8ca5b13a7e09dbb78d3a6194b5b78223e5",
   "root_hex": "ec0a6b441f3cf02652e0e7d0c11806607bd1f74b69f83c6d3d329752c4995ff2",

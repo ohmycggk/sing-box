@@ -267,6 +267,12 @@ func validateNowhereNw2InboundOptions(options *option.NowhereInboundOptions) err
 	if options.Egress {
 		return E.New("nowhere: egress is a Nowhere 3 field; remove it or select the Nowhere 3 stack with tls.alpn [\"nw3\"]")
 	}
+	if options.Cipher != "" {
+		return E.New("nowhere: cipher is a Nowhere 3 field; remove it or select the Nowhere 3 stack with tls.alpn [\"nw3\"]")
+	}
+	if options.Grade != "" {
+		return E.New("nowhere: grade is a Nowhere 3 field; remove it or select the Nowhere 3 stack with tls.alpn [\"nw3\"]")
+	}
 	return nil
 }
 
@@ -319,6 +325,12 @@ func validateNowhereNw2OutboundOptions(options *option.NowhereOutboundOptions) e
 	if options.Net != "" {
 		return E.New("nowhere: net is a Nowhere 3 field; remove it or select the Nowhere 3 stack with tls.alpn [\"nw3\"]")
 	}
+	if options.Cipher != "" {
+		return E.New("nowhere: cipher is a Nowhere 3 field; remove it or select the Nowhere 3 stack with tls.alpn [\"nw3\"]")
+	}
+	if options.Grade != "" {
+		return E.New("nowhere: grade is a Nowhere 3 field; remove it or select the Nowhere 3 stack with tls.alpn [\"nw3\"]")
+	}
 	return nil
 }
 
@@ -350,14 +362,17 @@ func newRouterNw3Upstream(tag, typ, detour string, router adapter.ConnectionRout
 }
 
 func (u *routerNw3Upstream) DialTCP(ctx context.Context, target wire.Target) (net.Conn, error) {
-	ctx = log.ContextWithNewID(ctx)
+	// The vendored Portal bounds its Upstream dial with a flow-setup context and
+	// cancels it as soon as DialTCP returns, while the flow outlives that call.
+	// Keep the session values but drop the deadline for the routed copy.
+	ctx = context.WithoutCancel(log.ContextWithNewID(ctx))
 	local, remote := net.Pipe()
 	u.router.RouteConnectionEx(ctx, remote, u.metadata(target), nil)
 	return local, nil
 }
 
 func (u *routerNw3Upstream) DialUDP(ctx context.Context, target wire.Target) (net.Conn, error) {
-	ctx = log.ContextWithNewID(ctx)
+	ctx = context.WithoutCancel(log.ContextWithNewID(ctx))
 	packetConn := newPacketPipe()
 	u.router.RoutePacketConnectionEx(ctx, packetConn, u.metadata(target), nil)
 	return packetConn.netConn(), nil
@@ -373,11 +388,52 @@ func (u *routerNw3Upstream) metadata(target wire.Target) adapter.InboundContext 
 	return metadata
 }
 
-// nowhereV3MorphKeys derives the Nowhere 3 Morph keys for the QUIC transport.
-// The TCP transport is wrapped inside the vendored Vector/Portal, so only QUIC
-// dials and QUIC listeners need this host-side derivation.
-func nowhereV3MorphKeys(password string) morph.Keys {
-	return morph.Derive([]byte(password))
+// nowhereV3MorphCipher resolves the Nowhere 3.5 Morph cipher option. An empty
+// value selects the default ChaCha20-IETF cipher; anything else must be exactly
+// "chacha" or "aes" (case-sensitive).
+func nowhereV3MorphCipher(raw string) (morph.Cipher, error) {
+	if raw == "" {
+		return morph.CipherChaCha, nil
+	}
+	return morph.ParseCipher(raw)
+}
+
+// nowhereV3MorphGrade resolves the Nowhere 3.5 Morph grade option. An empty
+// value selects the full grade; anything else must be exactly "full" or "core".
+func nowhereV3MorphGrade(raw string) (morph.Grade, error) {
+	if raw == "" {
+		return morph.GradeFull, nil
+	}
+	return morph.ParseGrade(raw)
+}
+
+// nowhereV3MorphKeys derives the Nowhere 3.5 Morph keys for the QUIC transport
+// with the configured cipher and grade. The TCP transport is wrapped inside the
+// vendored Vector/Portal, so only QUIC dials and listeners need this host-side
+// derivation. A nil result leaves the carrier as bare TLS/QUIC.
+func nowhereV3MorphKeys(password string, cipher morph.Cipher, grade morph.Grade, enabled bool) (*morph.Keys, error) {
+	if !enabled {
+		return nil, nil
+	}
+	keys, err := morph.DeriveWithOptions([]byte(password), cipher, grade)
+	if err != nil {
+		return nil, err
+	}
+	return &keys, nil
+}
+
+// nowhereV3MorphDatagramOverhead is the 12-byte unmasked nonce Morph UDP
+// prepends to every QUIC datagram. The vendored core subtracts it from the
+// datagram budget so fragmented payloads stay inside the path MTU.
+const nowhereV3MorphDatagramOverhead = 12
+
+// nowhereV3DatagramOverhead reports the bytes the core must reserve below the
+// QUIC datagram: the Morph nonce when Morph UDP is active, otherwise zero.
+func nowhereV3DatagramOverhead(morphEnabled bool, transport string) int {
+	if morphEnabled && transport == nowhereV3NetUDP {
+		return nowhereV3MorphDatagramOverhead
+	}
+	return 0
 }
 
 // packetPipe is an in-memory N.PacketConn pair: the router side reads and
@@ -388,18 +444,22 @@ type packetPipe struct {
 	out    chan []byte
 	closed chan struct{}
 
-	closeOnce     sync.Once
-	readDeadline  pipe.Deadline
-	writeDeadline pipe.Deadline
+	closeOnce         sync.Once
+	readDeadline      pipe.Deadline
+	writeDeadline     pipe.Deadline
+	connReadDeadline  pipe.Deadline
+	connWriteDeadline pipe.Deadline
 }
 
 func newPacketPipe() *packetPipe {
 	return &packetPipe{
-		in:            make(chan []byte, 64),
-		out:           make(chan []byte, 64),
-		closed:        make(chan struct{}),
-		readDeadline:  pipe.MakeDeadline(),
-		writeDeadline: pipe.MakeDeadline(),
+		in:                make(chan []byte, 64),
+		out:               make(chan []byte, 64),
+		closed:            make(chan struct{}),
+		readDeadline:      pipe.MakeDeadline(),
+		writeDeadline:     pipe.MakeDeadline(),
+		connReadDeadline:  pipe.MakeDeadline(),
+		connWriteDeadline: pipe.MakeDeadline(),
 	}
 }
 
@@ -417,6 +477,12 @@ func (p *packetPipe) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 }
 
 func (p *packetPipe) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	select {
+	case <-p.closed:
+		buffer.Release()
+		return net.ErrClosed
+	default:
+	}
 	payload := make([]byte, len(buffer.Bytes()))
 	copy(payload, buffer.Bytes())
 	buffer.Release()
@@ -431,8 +497,26 @@ func (p *packetPipe) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 }
 
 func (p *packetPipe) Close() error {
-	p.closeOnce.Do(func() { close(p.closed) })
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		p.readDeadline.Set(time.Time{})
+		p.writeDeadline.Set(time.Time{})
+		p.connReadDeadline.Set(time.Time{})
+		p.connWriteDeadline.Set(time.Time{})
+		drainPacketPipeChan(p.in)
+		drainPacketPipeChan(p.out)
+	})
 	return nil
+}
+
+func drainPacketPipeChan(ch chan []byte) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
 }
 
 func (p *packetPipe) LocalAddr() net.Addr { return M.Socksaddr{} }
@@ -473,12 +557,17 @@ func (c *packetPipeConn) Read(b []byte) (int, error) {
 		return copy(b, payload), nil
 	case <-c.closed:
 		return 0, net.ErrClosed
-	case <-c.readDeadline.Wait():
+	case <-c.connReadDeadline.Wait():
 		return 0, os.ErrDeadlineExceeded
 	}
 }
 
 func (c *packetPipeConn) Write(b []byte) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+	}
 	payload := make([]byte, len(b))
 	copy(payload, b)
 	select {
@@ -486,9 +575,25 @@ func (c *packetPipeConn) Write(b []byte) (int, error) {
 		return len(b), nil
 	case <-c.closed:
 		return 0, net.ErrClosed
-	case <-c.writeDeadline.Wait():
+	case <-c.connWriteDeadline.Wait():
 		return 0, os.ErrDeadlineExceeded
 	}
+}
+
+func (c *packetPipeConn) SetDeadline(t time.Time) error {
+	c.connReadDeadline.Set(t)
+	c.connWriteDeadline.Set(t)
+	return nil
+}
+
+func (c *packetPipeConn) SetReadDeadline(t time.Time) error {
+	c.connReadDeadline.Set(t)
+	return nil
+}
+
+func (c *packetPipeConn) SetWriteDeadline(t time.Time) error {
+	c.connWriteDeadline.Set(t)
+	return nil
 }
 
 func (c *packetPipeConn) RemoteAddr() net.Addr { return M.Socksaddr{} }

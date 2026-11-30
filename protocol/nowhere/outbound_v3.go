@@ -11,7 +11,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-box/protocol/nowhere/core/morph"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/qio"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/vector"
 	"github.com/sagernet/sing-box/protocol/nowhere/core/wire"
@@ -49,6 +48,9 @@ func NewOutboundV3(ctx context.Context, router adapter.Router, logger log.Contex
 	if err != nil {
 		return nil, err
 	}
+	if transport == nowhereV3NetUDP && !quicIncluded {
+		return nil, C.ErrQUICNotIncluded
+	}
 	if err := wire.ValidateServiceKey(options.Password); err != nil {
 		return nil, E.Cause(err, "nowhere: password")
 	}
@@ -61,17 +63,27 @@ func NewOutboundV3(ctx context.Context, router adapter.Router, logger log.Contex
 	if err != nil {
 		return nil, err
 	}
+	morphCipher, err := nowhereV3MorphCipher(options.Cipher)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: cipher")
+	}
+	morphGrade, err := nowhereV3MorphGrade(options.Grade)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: grade")
+	}
 	morphEnabled := resolveNowhereMorph(options.Morph, nowhereStackNw3)
-	var morphKeys *morph.Keys
-	if morphEnabled {
-		keys := nowhereV3MorphKeys(options.Password)
-		morphKeys = &keys
+	morphKeys, err := nowhereV3MorphKeys(options.Password, morphCipher, morphGrade, morphEnabled)
+	if err != nil {
+		return nil, E.Cause(err, "nowhere: morph keys")
 	}
 	clientConfig := vector.Config{
-		SharedKey:  options.Password,
-		Morph:      morphEnabled,
-		PortalAddr: server.String(),
-		TLS:        tlsConfig,
+		SharedKey:        options.Password,
+		Morph:            morphEnabled,
+		MorphCipher:      morphCipher,
+		MorphGrade:       morphGrade,
+		PortalAddr:       server.String(),
+		TLS:              tlsConfig,
+		DatagramOverhead: nowhereV3DatagramOverhead(morphEnabled, transport),
 	}
 	if transport == nowhereV3NetTCP {
 		portalDialer, err := dialer.NewWithOptions(dialer.Options{
@@ -97,7 +109,7 @@ func NewOutboundV3(ctx context.Context, router adapter.Router, logger log.Contex
 		clientConfig.TLS = nil
 		clientConfig.PortalAddr = ""
 		clientConfig.DialQUIC = func(dialCtx context.Context) (qio.Conn, error) {
-			return dialNowhereV3QUICCarrier(dialCtx, quicDialer, server, tlsConfig, options.QUICOptions, congestionControl, morphKeys)
+			return dialNowhereV3QUICCarrier(dialCtx, quicDialer, server, tlsConfig.Clone(), options.QUICOptions, congestionControl, morphKeys)
 		}
 	}
 	client, err := vector.New(clientConfig)
@@ -127,7 +139,11 @@ func (o *OutboundV3) DialContext(ctx context.Context, network string, destinatio
 	}
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
-		return client.OpenTCP(ctx, nw3TargetFromSocksaddr(destination))
+		target, err := nw3TargetFromSocksaddr(destination)
+		if err != nil {
+			return nil, err
+		}
+		return client.OpenTCP(ctx, target)
 	case N.NetworkUDP:
 		conn, err := o.ListenPacket(ctx, destination)
 		if err != nil {
@@ -144,7 +160,11 @@ func (o *OutboundV3) ListenPacket(ctx context.Context, destination M.Socksaddr) 
 	if err != nil {
 		return nil, err
 	}
-	conn, err := client.OpenUDP(ctx, nw3TargetFromSocksaddr(destination))
+	target, err := nw3TargetFromSocksaddr(destination)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := client.OpenUDP(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -193,19 +213,16 @@ func (o *OutboundV3) Close() error {
 	return client.Close()
 }
 
-var _ adapter.Outbound = (*OutboundV3)(nil)
+var (
+	_ adapter.Outbound                = (*OutboundV3)(nil)
+	_ adapter.Lifecycle               = (*OutboundV3)(nil)
+	_ adapter.InterfaceUpdateListener = (*OutboundV3)(nil)
+)
 
 // nw3TargetFromSocksaddr converts a sing destination into a Nowhere 3 target.
-func nw3TargetFromSocksaddr(destination M.Socksaddr) wire.Target {
-	if destination.IsIP() {
-		target, err := wire.NewIPTarget(destination.Addr, destination.Port)
-		if err == nil {
-			return target
-		}
+func nw3TargetFromSocksaddr(destination M.Socksaddr) (wire.Target, error) {
+	if destination.Fqdn != "" {
+		return wire.NewDomainTarget(destination.Fqdn, destination.Port)
 	}
-	target, err := wire.NewDomainTarget(destination.String(), destination.Port)
-	if err != nil {
-		return wire.Target{Port: destination.Port}
-	}
-	return target
+	return wire.NewIPTarget(destination.Addr, destination.Port)
 }

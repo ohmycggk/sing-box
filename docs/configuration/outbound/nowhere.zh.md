@@ -14,6 +14,8 @@ icon: material/new-box
   "password": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
   "net": "tcp",
   "morph": true,
+  "cipher": "chacha",
+  "grade": "full",
   "tls": {},
   "quic_congestion_control": "bbr",
 
@@ -77,12 +79,26 @@ Nowhere 3 传输：`"tcp"`（TLS over TCP，UDP 流量以 UoT 承载）或 `"udp
 
 #### morph
 
-为本端点的所有传输启用密钥变换（TLS 之下的 64 字节 TCP prelude、TLS 与 QUIC
-之下的方向性 ChaCha20 密钥）。默认：Nowhere 3 为 `true`，Nowhere 2 为 `false`。
+为本端点的所有传输启用密钥变换（Nowhere 3 下：TLS 之下的 64 字节认证 TCP
+prelude，以及 QUIC 之下的 12 字节 UDP prelude 与方向性逐包掩码）。默认：
+Nowhere 3 为 `true`，Nowhere 2 为 `false`。
 
 Morph 不会在带内协商：跳的两端（客户端与 Portal，或 Portal 与下一跳 Portal）
 必须使用相同设置；且两套协议栈的变换派生不同，因此同一跳上的所有对端必须运行
-相同协议栈。
+相同协议栈。在 Nowhere 3.5 开启 `morph` 时，启动阶段会按当前传输校验
+`NOW_MORPH_TCP_PRELUDE`（`net: "tcp"`）或 `NOW_MORPH_UDP_PRELUDE`（`net: "udp"`，
+默认 `fade`）。
+
+#### cipher
+
+Nowhere 3.5 Morph 加密算法：`chacha`（ChaCha20-IETF，默认）或 `aes`
+（AES-128-CTR）。即使 `morph` 关闭也会校验，且必须与对端一致。Nowhere 2 会拒绝
+该字段。
+
+#### grade
+
+Nowhere 3.5 Morph 掩码等级：`full`（掩码全部字节，默认）或 `core`（只掩码协议
+核心）。即使 `morph` 关闭也会校验，且必须与对端一致。Nowhere 2 会拒绝该字段。
 
 #### tls
 
@@ -121,7 +137,7 @@ Nowhere 3 是默认协议栈，是一套与 `nw2` 完全不同的线级格式。
 | TLS 版本 | 固定 TLS 1.3。配置 `tls.min_version` / `tls.max_version` 会被拒绝。 |
 | TLS 实现 | 仅标准库。`tls.utls` / `tls.ech` / `tls.reality` 会被拒绝。 |
 | 密钥 | 恰好 32 个 lowercase 十六进制字符（`[0-9a-f]{32}`）。`nw2` 客户端的宽松规则（解码后 1–255 字节）不适用。 |
-| Morph | 默认**开启**。显式配置 `morph` 仍然优先。Nowhere 3 的 Morph 变换与 `nw2` 使用不同派生，因此跳的两端必须运行相同协议栈。 |
+| Morph | 默认**开启**。显式配置 `morph` 仍然优先。Nowhere 3.5 支持 `cipher`（默认 `chacha` 或 `aes`）与 `grade`（默认 `full` 或 `core`），即使关闭 `morph` 也会校验；两端必须一致。 |
 | 传输 | 每个端点恰好一个，由 `net` 选择。 |
 | 被拒绝的 `nw2` 字段 | `up`、`down`、`mux`、`pool`、`prewarm_on_start`、`max_concurrent_dials`、`warm_backoff_initial`、`warm_backoff_max` 全部会被拒绝：Nowhere 3 只使用单一传输，连接池策略固定。 |
 
@@ -149,7 +165,8 @@ Nowhere 3 是默认协议栈，是一套与 `nw2` 完全不同的线级格式。
 
 Nowhere 2.2.1（`nw2`）是兼容旧版协议栈，仅为兼容 pre-nw3 对端而保留。将
 `tls.alpn` 设为 `["nw2"]`（或旧版 Portal 协商的其它任意单个 ALPN 值）即可选用；
-该协议栈上 `net` 会被拒绝。上传与下载传输通过 `up` / `down` 独立选择。
+该协议栈上 `net`、`cipher` 与 `grade` 会被拒绝。上传与下载传输通过 `up` / `down`
+独立选择。
 
 它仅协商配置的 ALPN，与旧版 1.8 端点不互通。认证使用绑定 TLS exporter 的
 AuthFrame；FlowHeader 为 5 字节，携带 0..7 的 HOPS 转发预算；TLS Mux 基于信用

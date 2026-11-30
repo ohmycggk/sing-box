@@ -15,6 +15,8 @@ icon: material/new-box
   "password": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
   "net": "tcp",
   "morph": true,
+  "cipher": "chacha",
+  "grade": "full",
   "tls": {},
   "quic_congestion_control": "bbr",
 
@@ -64,6 +66,17 @@ lowercase 十六进制字符、允许奇数长度）只适用于 `nw2` 协议栈
 
 两套协议栈的变换派生不同，因此同一跳上的所有对端必须运行相同协议栈。
 
+#### cipher
+
+Nowhere 3.5 Morph 加密算法：`chacha`（ChaCha20-IETF，默认）或 `aes`
+（AES-128-CTR）。即使 `morph` 关闭也会校验，且必须与客户端一致。Nowhere 2 会
+拒绝该字段。
+
+#### grade
+
+Nowhere 3.5 Morph 掩码等级：`full`（默认）或 `core`。即使 `morph` 关闭也会
+校验，且必须与客户端一致。Nowhere 2 会拒绝该字段。
+
 #### net
 
 Nowhere 3 传输：`"tcp"`（TLS over TCP，UDP 流量以 UoT 承载）或 `"udp"`
@@ -90,11 +103,13 @@ Nowhere 3 传输：`"tcp"`（TLS over TCP，UDP 流量以 UoT 承载）或 `"udp
 
 #### egress
 
-Nowhere 3 出口桥接模式。设为 `true` 时，Portal 不在本地路由流量：它通过 QUIC
-接受唯一的 [Nowhere Egress](/configuration/inbound/nowhere-egress/) 注册，
-并把所有已认证 flow 转发给该出口。
+Nowhere 3 出口桥接模式。设为 `true` 时，Portal 不在本地路由流量：它在自己的
+传输上接受 [Nowhere Egress](/configuration/inbound/nowhere-egress/) 注册，
+并把每个已认证 flow 转发给其中一个出口。
 
-需要 `net: "udp"`——注册握手只存在于 QUIC 传输上。在 `nw2` 协议栈上会被拒绝。
+注册组成一个 FIFO。QUIC 注册在每个 flow 结束后回到队尾并继续服务；TLS 注册
+只承载一个 flow。两种传输都可用（`net: "tcp"` 与 `net: "udp"`）。在 `nw2`
+协议栈上会被拒绝。
 
 #### tls
 
@@ -118,8 +133,6 @@ Nowhere 固定使用 TLS 1.3。ALPN 决定协议栈：
 {
   "enabled": true,
   "alpn": ["nw3"],
-  "min_version": "1.3",
-  "max_version": "1.3",
   "certificate_path": "/path/cert.pem",
   "key_path": "/path/key.pem"
 }
@@ -144,7 +157,7 @@ Nowhere 3 是默认协议栈，是一套与 `nw2` 完全不同的线级格式。
 | TLS 版本 | 固定 TLS 1.3。配置 `tls.min_version` / `tls.max_version` 会被拒绝。 |
 | TLS 实现 | 仅标准库。`tls.utls` / `tls.ech` / `tls.reality` 会被拒绝；`tls.acme` / `tls.certificate_provider` 会被拒绝（必须使用静态证书）。 |
 | 密钥 | 恰好 32 个 lowercase 十六进制字符（`[0-9a-f]{32}`）。`nw2` 的宽松规则（32–64、允许奇数长度）不适用。 |
-| Morph | 默认**开启**。显式配置 `morph` 仍然优先。Nowhere 3 的 Morph 变换与 `nw2` 使用不同派生，因此跳的两端必须运行相同协议栈。 |
+| Morph | 默认**开启**。显式配置 `morph` 仍然优先。Nowhere 3.5 支持 `cipher`（默认 `chacha` 或 `aes`）与 `grade`（默认 `full` 或 `core`），即使关闭 `morph` 也会校验；两端必须一致。 |
 | 传输 | 每个端点恰好一个，由 `net` 选择。 |
 | 链式转发 | `next` 会被拒绝；Nowhere 3 没有原生 Portal 链式转发。 |
 | 准入上限 | `max_unauthenticated_connections` / `max_unauthenticated_per_source` 会被拒绝；内建 Portal 自行管理准入。 |
@@ -174,8 +187,8 @@ Nowhere 3 是默认协议栈，是一套与 `nw2` 完全不同的线级格式。
 
 Nowhere 2.2.1（`nw2`）是兼容旧版协议栈，仅为兼容 pre-nw3 对端而保留。将
 `tls.alpn` 设为 `["nw2"]`（或旧版客户端协商的其它任意单个 ALPN 值）即可选用；
-该协议栈上 `net` 与 `egress` 会被拒绝。它仅协商配置的 ALPN，与旧版 1.8 端点
-不互通。
+该协议栈上 `net`、`egress`、`cipher` 与 `grade` 会被拒绝。它仅协商配置的 ALPN，
+与旧版 1.8 端点不互通。
 
 它接受 TLS/TCP，以及（在 `with_quic` 构建下）QUIC/UDP 传输，完成认证后把
 TCP/UDP 目标交给 SingBox 路由（除非通过 `next` 链式转发到另一个 Portal）。

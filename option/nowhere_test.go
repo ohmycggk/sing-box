@@ -230,3 +230,58 @@ func TestNowhereNetJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"password":"secret","tls":{"enabled":true,"alpn":["nw2"]}}`), &legacy))
 	require.Equal(t, []string{"nw2"}, []string(legacy.TLS.ALPN))
 }
+
+func TestNowhereV3MorphCipherGradeAndEgressJSON(t *testing.T) {
+	t.Parallel()
+
+	var outbound NowhereOutboundOptions
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"server":"127.0.0.1",
+		"server_port":2077,
+		"password":"0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+		"net":"udp",
+		"morph":true,
+		"cipher":"aes",
+		"grade":"core",
+		"tls":{"enabled":true,"insecure":true}
+	}`), &outbound))
+	require.Equal(t, "aes", outbound.Cipher)
+	require.Equal(t, "core", outbound.Grade)
+	encoded, err := json.Marshal(outbound)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"cipher":"aes"`)
+	require.Contains(t, string(encoded), `"grade":"core"`)
+
+	var inbound NowhereInboundOptions
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"password":"0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+		"net":"tcp",
+		"egress":true,
+		"morph":false,
+		"cipher":"chacha",
+		"grade":"full"
+	}`), &inbound))
+	require.True(t, inbound.Egress)
+	require.Equal(t, "chacha", inbound.Cipher)
+	require.Equal(t, "full", inbound.Grade)
+
+	var egress NowhereEgressInboundOptions
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"server":"portal.example.com",
+		"server_port":2080,
+		"password":"0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+		"net":"tcp",
+		"morph":true,
+		"cipher":"aes",
+		"grade":"core",
+		"insecure":true
+	}`), &egress))
+	require.Equal(t, "tcp", egress.Net)
+	require.Equal(t, "aes", egress.Cipher)
+	require.Equal(t, "core", egress.Grade)
+	encoded, err = json.Marshal(egress)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"net":"tcp"`)
+	require.Contains(t, string(encoded), `"cipher":"aes"`)
+	require.Contains(t, string(encoded), `"grade":"core"`)
+}

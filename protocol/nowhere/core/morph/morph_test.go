@@ -239,13 +239,160 @@ func TestServerDropsUnsupportedQUICVersions(t *testing.T) {
 	}
 }
 
+func TestUDPPreludeFadeLayoutAndSingleSend(t *testing.T) {
+	for i := 0; i < 32; i++ {
+		got, err := generateUDPPreludeWith("fade", readEntropy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range got[:2] {
+			if b < 0x20 || b > 0x7e {
+				t.Fatalf("fade ascii %#x", b)
+			}
+		}
+		for _, b := range got[2:10] {
+			if b&0x80 != 0 {
+				t.Fatalf("fade low7 %#x", b)
+			}
+		}
+	}
+	low, err := generateUDPPreludeWith("low7", readEntropy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range low {
+		if b&0x80 != 0 {
+			t.Fatalf("low7[%d]=%#x", i, b)
+		}
+	}
+
+	keys := Derive([]byte("0123456789abcdef0123456789abcdef"))
+	rawClient, rawServer := packetPipe()
+	defer rawClient.Close()
+	defer rawServer.Close()
+	client, err := WrapPacketConn(rawClient, keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := WrapPacketConn(rawServer, keys, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte{0x40, 1, 2, 3}
+	errCh := make(chan error, 1)
+	go func() {
+		if _, err := client.WriteTo(payload, nil); err != nil {
+			errCh <- err
+			return
+		}
+		if _, err := client.WriteTo(payload, nil); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	buf := make([]byte, 64)
+	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := server.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("first delivered %#x", buf[:n])
+	}
+	n, _, err = server.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("second delivered %#x", buf[:n])
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	// The server socket itself never emits a prelude.
+	go func() {
+		_, _ = server.WriteTo(payload, nil)
+	}()
+	n, _, err = client.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("server write %#x", buf[:n])
+	}
+}
+
+func TestUDPPreludeWouldBlockRetriesSameBytes(t *testing.T) {
+	keys := Derive([]byte("0123456789abcdef0123456789abcdef"))
+	raw := &blockOnceConn{}
+	client, err := WrapPacketConn(raw, keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.WriteTo([]byte{1}, nil); !errors.As(err, new(net.Error)) {
+		t.Fatalf("first write = %v, want a timeout", err)
+	}
+	if _, err := client.WriteTo([]byte{1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.writes) != 2 {
+		t.Fatalf("writes = %d, want prelude then datagram", len(raw.writes))
+	}
+	if len(raw.writes[0]) != udpPreludeLen {
+		t.Fatalf("prelude length %d", len(raw.writes[0]))
+	}
+	if !bytes.Equal(raw.blocked, raw.writes[0]) {
+		t.Fatal("retried prelude bytes differ")
+	}
+	if len(raw.writes[1]) <= udpPreludeLen {
+		t.Fatal("second write was not a masked datagram")
+	}
+}
+
+type blockOnceConn struct {
+	net.PacketConn
+	once    int
+	blocked []byte
+	writes  [][]byte
+}
+
+func (c *blockOnceConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.once++
+	if c.once == 1 {
+		c.blocked = append([]byte(nil), p...)
+		return 0, timeoutError{}
+	}
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	return len(p), nil
+}
+
+func (c *blockOnceConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.EOF }
+func (c *blockOnceConn) Close() error                           { return nil }
+func (c *blockOnceConn) LocalAddr() net.Addr                    { return nil }
+func (c *blockOnceConn) SetDeadline(time.Time) error            { return nil }
+func (c *blockOnceConn) SetReadDeadline(time.Time) error        { return nil }
+func (c *blockOnceConn) SetWriteDeadline(time.Time) error       { return nil }
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
 func TestServerReadFromSkipsUnsupportedThenReturnsNext(t *testing.T) {
 	keys := Derive([]byte("0123456789abcdef0123456789abcdef"))
 	rawClient, rawServer := packetPipe()
 	defer rawClient.Close()
 	defer rawServer.Close()
-	server := WrapPacketConn(rawServer, keys, false)
-	client := WrapPacketConn(rawClient, keys, true)
+	server, err := WrapPacketConn(rawServer, keys, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := WrapPacketConn(rawClient, keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	rejected := []byte{0xc0, 0xff, 0xff, 0xff, 0xff, 1, 2, 3}
 	accepted := []byte{0x40, 7, 8, 9}
@@ -361,16 +508,27 @@ func wrapTCPClientPolicy(conn net.Conn, keys Keys, policy preludePolicy) (net.Co
 	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
 		return nil, err
 	}
+	readCipher, err := newTCPCipher(keys.Cipher, &keys.TCPS2C, &nonce)
+	if err != nil {
+		return nil, err
+	}
+	writeCipher, err := newTCPCipher(keys.Cipher, &keys.TCPC2S, &nonce)
+	if err != nil {
+		return nil, err
+	}
 	encodePrelude(keys.state, &prelude, &nonce, identity, counter)
 	pref := make([]byte, 0, preludeLen+nonceLen)
 	pref = append(pref, prelude[:]...)
 	pref = append(pref, nonce[:]...)
 	return &tcpConn{
-		Conn:      conn,
-		readKey:   keys.TCPS2C,
-		writeKey:  keys.TCPC2S,
-		nonce:     nonce,
-		writePref: pref,
+		Conn:        conn,
+		cipher:      keys.Cipher,
+		readKey:     keys.TCPS2C,
+		writeKey:    keys.TCPC2S,
+		nonce:       nonce,
+		readCipher:  readCipher,
+		writeCipher: writeCipher,
+		writePref:   pref,
 	}, nil
 }
 
@@ -378,5 +536,121 @@ func assertHex(t *testing.T, got []byte, want string) {
 	t.Helper()
 	if hex.EncodeToString(got) != want {
 		t.Fatalf("got %x want %s", got, want)
+	}
+}
+
+func TestTCPConnClearsHandshakeBuffers(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer serverSide.Close()
+
+	keys := Derive([]byte("0123456789abcdef0123456789abcdef"))
+	client, err := WrapTCPClient(clientSide, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := WrapTCPServer(serverSide, keys)
+	payload := minimalClientHello()
+
+	errCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(payload))
+		_, err := io.ReadFull(server, buf)
+		errCh <- err
+	}()
+	if _, err := client.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+
+	c := client.(*tcpConn)
+	c.writeMu.Lock()
+	writePref := c.writePref
+	c.writeMu.Unlock()
+	if writePref != nil {
+		t.Fatalf("client writePref not cleared after first Write: cap=%d", cap(writePref))
+	}
+
+	s := server.(*tcpConn)
+	s.readMu.Lock()
+	pending := s.pending
+	s.readMu.Unlock()
+	if pending != nil {
+		t.Fatalf("server pending not cleared after draining ClientHello: cap=%d", cap(pending))
+	}
+}
+
+func TestPacketConnCloseReleasesReadBuf(t *testing.T) {
+	keys := Derive([]byte("0123456789abcdef0123456789abcdef"))
+
+	// Case 1: closing an idle packetConn after a read releases readBuf.
+	left, right := packetPipe()
+	cli, err := WrapPacketConn(left, keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := WrapPacketConn(right, keys, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{0x40, 1, 2, 3, 4} // short-header QUIC packet
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cli.WriteTo(want, nil)
+		errCh <- err
+	}()
+	buf := make([]byte, 2048)
+	n, _, err := srv.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:n], want) {
+		t.Fatalf("got %x want %x", buf[:n], want)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cli.Close()
+	spc := srv.(*packetConn)
+	spc.rxMu.Lock()
+	idleBuf := spc.readBuf
+	spc.rxMu.Unlock()
+	if idleBuf != nil {
+		t.Fatalf("idle Close retained readBuf: cap=%d", cap(idleBuf))
+	}
+
+	// Case 2: closing while a goroutine is blocked in ReadFrom must not let
+	// ReadFrom's defer re-populate readBuf on the closed packetConn.
+	left2, right2 := packetPipe()
+	defer left2.Close()
+	srv2, err := WrapPacketConn(right2, keys, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 2048)
+		_, _, _ = srv2.ReadFrom(tmp)
+	}()
+	// Give ReadFrom a moment to enter the underlying pipe read.
+	time.Sleep(20 * time.Millisecond)
+	_ = srv2.Close()
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked ReadFrom did not exit after Close")
+	}
+	spc2 := srv2.(*packetConn)
+	spc2.rxMu.Lock()
+	activeBuf := spc2.readBuf
+	spc2.rxMu.Unlock()
+	if activeBuf != nil {
+		t.Fatalf("concurrent Close+ReadFrom retained readBuf: cap=%d", cap(activeBuf))
 	}
 }

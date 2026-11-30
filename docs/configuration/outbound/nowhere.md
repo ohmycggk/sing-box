@@ -14,6 +14,8 @@ icon: material/new-box
   "password": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
   "net": "tcp",
   "morph": true,
+  "cipher": "chacha",
+  "grade": "full",
   "tls": {},
   "quic_congestion_control": "bbr",
 
@@ -85,12 +87,28 @@ its transports via `up` / `down` instead. `"udp"` requires the build tag
 #### morph
 
 Enable the keyed transport transform for every transport of this endpoint
-(64-byte TCP prelude below TLS, directional ChaCha20 keys below QUIC). Default:
-`true` on Nowhere 3, `false` on Nowhere 2.
+(64-byte authenticated TCP prelude below TLS, 12-byte UDP prelude and
+directional per-datagram masking below QUIC on Nowhere 3). Default: `true` on
+Nowhere 3, `false` on Nowhere 2.
 
 There is no in-band negotiation: `morph` must be enabled on both ends of a hop
 (client and Portal, or Portal and next Portal), and the two stacks derive the
-transform differently, so every peer on a hop must run the same stack.
+transform differently, so every peer on a hop must run the same stack. On
+Nowhere 3.5 with `morph` enabled, `NOW_MORPH_TCP_PRELUDE` (when `net: "tcp"`)
+or `NOW_MORPH_UDP_PRELUDE` (when `net: "udp"`, default `fade`) is validated for
+the active carrier at startup.
+
+#### cipher
+
+Nowhere 3.5 Morph cipher: `chacha` (ChaCha20-IETF, the default) or `aes`
+(AES-128-CTR). It is validated even when `morph` is off, and it must match the
+peer. Nowhere 2 rejects it.
+
+#### grade
+
+Nowhere 3.5 Morph masking grade: `full` (mask every byte, the default) or
+`core` (mask only the protocol core and keep the rest as-is). It is validated
+even when `morph` is off, and it must match the peer. Nowhere 2 rejects it.
 
 #### tls
 
@@ -134,7 +152,7 @@ with `nw2`. Differences from the legacy fields:
 | TLS version | Pinned to TLS 1.3. `tls.min_version` / `tls.max_version` are rejected. |
 | TLS stack | Standard library only. `tls.utls` / `tls.ech` / `tls.reality` are rejected. |
 | Key | Exactly 32 lowercase hex characters (`[0-9a-f]{32}`). The lenient `nw2` client rule (1–255 decoded bytes) does not apply. |
-| Morph | Defaults to **on**. An explicit `morph` still wins. The Nowhere 3 Morph transform uses a different derivation than `nw2`, so both ends of a hop must run the same stack. |
+| Morph | Defaults to **on**. An explicit `morph` still wins. Nowhere 3.5 supports `cipher` (`chacha` default or `aes`) and `grade` (`full` default or `core`), both validated even when `morph` is off. Both ends must match. |
 | Transports | Exactly one per endpoint, selected by `net`. |
 | Rejected `nw2` fields | `up`, `down`, `mux`, `pool`, `prewarm_on_start`, `max_concurrent_dials`, `warm_backoff_initial`, `warm_backoff_max` are all rejected: Nowhere 3 speaks one transport with fixed pooling. |
 
@@ -162,8 +180,9 @@ A minimal Nowhere 3 client over the UDP (QUIC) transport:
 
 Nowhere 2.2.1 (`nw2`) is the legacy stack, kept for compatibility with pre-nw3
 peers. Select it by setting `tls.alpn` to `["nw2"]` (or any other single ALPN
-value the legacy Portal negotiates); `net` is rejected on this stack. Upload
-and download transports are selected independently via `up` / `down`.
+value the legacy Portal negotiates); `net`, `cipher`, and `grade` are rejected
+on this stack. Upload and download transports are selected independently via
+`up` / `down`.
 
 It negotiates exactly the configured ALPN and does not interoperate with legacy
 1.8 peers. Authentication is an exporter-bound AuthFrame, the FlowHeader is 5
