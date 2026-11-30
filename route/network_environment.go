@@ -34,7 +34,12 @@ func (r *NetworkManager) updateNetworkEnvironment() {
 		r.environmentUpdateTimer.Stop()
 	}
 	var defaultInterface *adapter.NetworkInterface
-	if r.interfaceMonitor != nil {
+	if r.defaultOptions.BindInterface != "" {
+		bindInterface, err := r.interfaceFinder.ByName(r.defaultOptions.BindInterface)
+		if err == nil {
+			defaultInterface = &adapter.NetworkInterface{Interface: *bindInterface}
+		}
+	} else if r.interfaceMonitor != nil {
 		defaultInterface = r.DefaultNetworkInterface()
 	}
 	var (
@@ -86,10 +91,13 @@ func (r *NetworkManager) updateNetworkEnvironment() {
 	changed := environmentHash != r.networkEnvironment
 	r.networkEnvironment = environmentHash
 	r.stateAccess.Unlock()
-	if !changed || len(options) == 0 {
+	if !changed {
 		return
 	}
-	r.logger.Info("updated network environment: ", strings.Join(options, ", "))
+	if len(options) > 0 {
+		r.logger.Info("updated network environment: ", strings.Join(options, ", "))
+	}
+	r.FlushSystemDNSCache()
 }
 
 func formatEnvironmentValues(values []string) string {

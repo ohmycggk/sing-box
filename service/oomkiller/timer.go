@@ -40,7 +40,6 @@ type memorySample struct {
 type pressureThresholds struct {
 	trigger uint64
 	armed   uint64
-	resume  uint64
 }
 
 type timerConfig struct {
@@ -98,32 +97,36 @@ func buildTimerConfig(options option.OOMKillerServiceOptions, memoryLimit uint64
 	}, nil
 }
 
-type adaptiveTimer struct {
-	timerConfig
-	logger          log.ContextLogger
-	network         adapter.NetworkManager
-	connections     adapter.ConnectionManager
-	cacheFile       adapter.CacheFile
-	recorder        *Recorder
-	limitThresholds pressureThresholds
-
-	access                  sync.Mutex
-	timer                   *time.Timer
+type timerState struct {
 	state                   pressureState
 	currentInterval         time.Duration
 	forceMinInterval        bool
 	pendingPressureBaseline bool
 	pressureBaseline        memorySample
 	pressureBaselineTime    time.Time
+	hasReset                bool
+	bestSinceReset          memorySample
 }
 
-func newAdaptiveTimer(logger log.ContextLogger, network adapter.NetworkManager, connections adapter.ConnectionManager, cacheFile adapter.CacheFile, recorder *Recorder, config timerConfig) *adaptiveTimer {
+type adaptiveTimer struct {
+	timerConfig
+	logger          log.ContextLogger
+	network         adapter.NetworkManager
+	connections     adapter.ConnectionManager
+	recorder        *Recorder
+	limitThresholds pressureThresholds
+
+	access sync.Mutex
+	timer  *time.Timer
+	timerState
+}
+
+func newAdaptiveTimer(logger log.ContextLogger, network adapter.NetworkManager, connections adapter.ConnectionManager, recorder *Recorder, config timerConfig) *adaptiveTimer {
 	t := &adaptiveTimer{
 		timerConfig: config,
 		logger:      logger,
 		network:     network,
 		connections: connections,
-		cacheFile:   cacheFile,
 		recorder:    recorder,
 	}
 	if config.policyMode == policyModeMemoryLimit || config.policyMode == policyModeNetworkExtension {
@@ -132,9 +135,17 @@ func newAdaptiveTimer(logger log.ContextLogger, network adapter.NetworkManager, 
 	return t
 }
 
-func (t *adaptiveTimer) start() {
+func (t *adaptiveTimer) start(carriedState *timerState) {
 	t.access.Lock()
 	defer t.access.Unlock()
+	if t.timer != nil {
+		return
+	}
+	if carriedState != nil {
+		t.timerState = *carriedState
+		t.timer = time.AfterFunc(t.minInterval, t.poll)
+		return
+	}
 	t.startLocked()
 }
 
@@ -147,13 +158,14 @@ func (t *adaptiveTimer) startLocked() {
 	t.timer = time.AfterFunc(t.minInterval, t.poll)
 }
 
-func (t *adaptiveTimer) stop() {
+func (t *adaptiveTimer) stop() timerState {
 	t.access.Lock()
 	defer t.access.Unlock()
 	if t.timer != nil {
 		t.timer.Stop()
 		t.timer = nil
 	}
+	return t.timerState
 }
 
 func (t *adaptiveTimer) poll() {
@@ -173,6 +185,10 @@ func (t *adaptiveTimer) poll() {
 	}
 	previousState := t.state
 	t.state = t.nextState(sample)
+	if t.hasReset {
+		t.bestSinceReset.usage = min(t.bestSinceReset.usage, sample.usage)
+		t.bestSinceReset.available = max(t.bestSinceReset.available, sample.available)
+	}
 	if t.state == pressureStateNormal {
 		t.forceMinInterval = false
 		if !t.pressureBaselineTime.IsZero() && time.Since(t.pressureBaselineTime) > t.maxInterval {
@@ -180,7 +196,7 @@ func (t *adaptiveTimer) poll() {
 		}
 	}
 	t.timer.Reset(t.intervalForState())
-	triggered = previousState != pressureStateTriggered && t.state == pressureStateTriggered
+	triggered = t.state == pressureStateTriggered && t.resetDue(sample)
 	if !triggered && !t.pressureBaselineTime.IsZero() && t.memoryLimit > 0 &&
 		sample.usage > t.pressureBaseline.usage && sample.usage < t.memoryLimit {
 		elapsed := time.Since(t.pressureBaselineTime)
@@ -195,6 +211,10 @@ func (t *adaptiveTimer) poll() {
 				t.state = pressureStateTriggered
 			}
 		}
+	}
+	if triggered {
+		t.hasReset = true
+		t.bestSinceReset = sample
 	}
 	state := t.state
 	t.access.Unlock()
@@ -229,38 +249,56 @@ func (t *adaptiveTimer) poll() {
 			t.network.ResetNetwork(context.Background())
 		}
 	}
-	t.releaseMemory()
+	badCleanup()
+	runtimeDebug.FreeOSMemory()
 	if t.recorder != nil {
-		t.recorder.recordReset(reason, sample, readMemorySample(t.policyMode), connections, t.killerDisabled)
-		t.recorder.snapshot(SnapshotReasonReset, sample, false)
+		after := readMemorySample(t.policyMode)
+		t.recorder.recordReset(reason, sample, after, connections, t.killerDisabled)
+		t.recorder.snapshot(SnapshotReasonReset, sample, t.belowTrigger(after), false)
 	}
 }
 
-func (t *adaptiveTimer) releaseMemory() {
-	if t.cacheFile != nil {
-		t.cacheFile.Flush()
+func (t *adaptiveTimer) resetDue(sample memorySample) bool {
+	if !t.hasReset {
+		return true
 	}
-	badCleanup()
-	runtimeDebug.FreeOSMemory()
+	switch t.policyMode {
+	case policyModeMemoryLimit, policyModeNetworkExtension:
+		return sample.usage-t.bestSinceReset.usage >= t.limitThresholds.trigger-t.limitThresholds.armed
+	case policyModeAvailable:
+		thresholds := t.availableThresholds(sample)
+		return t.bestSinceReset.available-sample.available >= thresholds.armed-thresholds.trigger
+	default:
+		return false
+	}
+}
+
+func (t *adaptiveTimer) belowTrigger(sample memorySample) bool {
+	switch t.policyMode {
+	case policyModeMemoryLimit, policyModeNetworkExtension:
+		return sample.usage < t.limitThresholds.trigger
+	case policyModeAvailable:
+		return !sample.availableKnown || sample.available > t.availableThresholds(sample).trigger
+	default:
+		return true
+	}
 }
 
 func (t *adaptiveTimer) nextState(sample memorySample) pressureState {
 	switch t.policyMode {
 	case policyModeMemoryLimit, policyModeNetworkExtension:
-		return nextPressureState(t.state,
+		return nextPressureState(
 			sample.usage >= t.limitThresholds.trigger,
 			sample.usage >= t.limitThresholds.armed,
-			sample.usage >= t.limitThresholds.resume,
 		)
 	case policyModeAvailable:
 		if !sample.availableKnown {
 			return pressureStateNormal
 		}
 		thresholds := t.availableThresholds(sample)
-		return nextPressureState(t.state,
+		return nextPressureState(
 			sample.available <= thresholds.trigger,
 			sample.available <= thresholds.armed,
-			sample.available <= thresholds.resume,
 		)
 	default:
 		return pressureStateNormal
@@ -270,11 +308,9 @@ func (t *adaptiveTimer) nextState(sample memorySample) pressureState {
 func computeLimitThresholds(memoryLimit uint64, safetyMargin uint64) pressureThresholds {
 	triggerMargin := min(safetyMargin, memoryLimit)
 	armedMargin := min(triggerMargin*2, memoryLimit)
-	resumeMargin := min(triggerMargin*4, memoryLimit)
 	return pressureThresholds{
 		trigger: memoryLimit - triggerMargin,
 		armed:   memoryLimit - armedMargin,
-		resume:  memoryLimit - resumeMargin,
 	}
 }
 
@@ -290,7 +326,6 @@ func (t *adaptiveTimer) availableThresholds(sample memorySample) pressureThresho
 	return pressureThresholds{
 		trigger: triggerMargin,
 		armed:   triggerMargin * 2,
-		resume:  triggerMargin * 4,
 	}
 }
 
@@ -326,13 +361,7 @@ func (t *adaptiveTimer) logDetails(sample memorySample) string {
 	return ""
 }
 
-func nextPressureState(current pressureState, shouldTrigger, shouldArm, shouldStayTriggered bool) pressureState {
-	if current == pressureStateTriggered {
-		if shouldStayTriggered {
-			return pressureStateTriggered
-		}
-		return pressureStateNormal
-	}
+func nextPressureState(shouldTrigger, shouldArm bool) pressureState {
 	if shouldTrigger {
 		return pressureStateTriggered
 	}

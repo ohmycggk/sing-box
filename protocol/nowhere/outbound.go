@@ -353,6 +353,16 @@ func (o *Outbound) InterfaceUpdated(ctx context.Context) {
 	}
 }
 
+func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateInitialize {
+		return nil
+	}
+	if scope != nil {
+		scope.Add(o.Close)
+	}
+	return nil
+}
+
 func (o *Outbound) Close() error {
 	o.mu.Lock()
 	if o.closed {

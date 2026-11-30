@@ -108,8 +108,9 @@ func testInboundChainedPortalForwarding(t *testing.T, testCase chainTestCase) {
 		Next: next,
 	})
 	require.NoError(t, err)
-	require.NoError(t, relay.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = relay.Close() })
+	relayInbound := relay.(*Inbound)
+	require.NoError(t, relayInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = relayInbound.Close() })
 
 	client, err := NewOutbound(context.Background(), nil, logger, "client", option.NowhereOutboundOptions{
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: relayPort},
@@ -191,7 +192,6 @@ func testInboundChainedPortalForwarding(t *testing.T, testCase chainTestCase) {
 	// Interface updates rotate the chained upstream even though this relay
 	// listens on TCP only. The retired bundle is closed after its active flows
 	// return, while new flows use the replacement generation.
-	relayInbound := relay.(*Inbound)
 	oldBundle := relayInbound.nextUpstream.currentBundleForTest()
 	require.NotNil(t, oldBundle)
 	relayInbound.InterfaceUpdated(context.Background())
@@ -216,7 +216,7 @@ func testInboundChainedPortalForwarding(t *testing.T, testCase chainTestCase) {
 	require.NoError(t, conn.Close())
 
 	require.NoError(t, clientOutbound.Close())
-	require.NoError(t, relay.Close())
+	require.NoError(t, relayInbound.Close())
 	// relay.Close() must close the chained bundle after the handler drained
 	// (PortalUpstream's non-owning contract): the next hop rejects new flows.
 	_, err = newBundle.OpenTCP(context.Background(), target)
@@ -330,7 +330,7 @@ func startChainTestRelay(t *testing.T, certPEM, keyPEM []byte, password string, 
 	})
 	require.NoError(t, err)
 	relayInbound := relay.(*Inbound)
-	require.NoError(t, relayInbound.Start(adapter.StartStateStart))
+	require.NoError(t, relayInbound.Start(adapter.StartStateStart, nil))
 	t.Cleanup(func() { _ = relayInbound.Close() })
 	return relayInbound, listenPort
 }
@@ -389,7 +389,7 @@ func TestNewInboundAcceptsChainedPortalNoneServerNameAndPin(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	_ = relay.Close()
+	_ = relay.(*Inbound).Close()
 }
 
 func TestNewInboundRejectsChainedPortalInvalidServerName(t *testing.T) {

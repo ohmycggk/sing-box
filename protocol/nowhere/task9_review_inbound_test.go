@@ -196,7 +196,7 @@ func TestInboundLifecycleIOOutsideMutex(t *testing.T) {
 		tlsConfig := &task9InboundTLS{startPhase: startPhase, closePhase: newTask9ClosePhase(nil, false)}
 		inbound := &Inbound{config: task9ShutdownConfig(t, time.Second), tlsConfig: tlsConfig}
 		startResult := make(chan error, 1)
-		go func() { startResult <- inbound.Start(adapter.StartStateStart) }()
+		go func() { startResult <- inbound.Start(adapter.StartStateStart, nil) }()
 		startPhase.waitEntered(t)
 
 		assertTask9ShutdownNotBlockedByLifecycleMutex(t, inbound)

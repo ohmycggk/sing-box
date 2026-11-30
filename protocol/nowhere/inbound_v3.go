@@ -117,7 +117,7 @@ func NewInboundV3(ctx context.Context, router adapter.Router, logger log.Context
 	}, nil
 }
 
-func (h *InboundV3) Start(stage adapter.StartStage) error {
+func (h *InboundV3) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -150,6 +150,9 @@ func (h *InboundV3) Start(stage adapter.StartStage) error {
 		h.lifecycleMu.Unlock()
 		cancelServe()
 		return err
+	}
+	if scope != nil {
+		scope.Add(h.Close)
 	}
 	return nil
 }

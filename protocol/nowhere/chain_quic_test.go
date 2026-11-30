@@ -74,7 +74,7 @@ func startChainTestMatrixRelay(t *testing.T, certPEM, keyPEM []byte, password st
 	})
 	require.NoError(t, err)
 	relayInbound := relay.(*Inbound)
-	require.NoError(t, relayInbound.Start(adapter.StartStateStart))
+	require.NoError(t, relayInbound.Start(adapter.StartStateStart, nil))
 	t.Cleanup(func() { _ = relayInbound.Close() })
 	return listenPort
 }

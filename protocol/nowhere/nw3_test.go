@@ -268,7 +268,7 @@ func TestNewInboundDispatchesStackByALPN(t *testing.T) {
 	in, err := NewInbound(context.Background(), &nw3TestRouter{}, logger, "nw2", legacy())
 	require.NoError(t, err)
 	require.IsType(t, &Inbound{}, in)
-	require.NoError(t, in.Close())
+	require.NoError(t, in.(*Inbound).Close())
 
 	withEgress := legacy()
 	withEgress.Egress = true
@@ -282,7 +282,7 @@ func TestNewInboundDispatchesStackByALPN(t *testing.T) {
 	v3Inbound, err := NewInbound(context.Background(), &nw3TestRouter{}, logger, "nw3", v3)
 	require.NoError(t, err)
 	require.IsType(t, &InboundV3{}, v3Inbound)
-	require.NoError(t, v3Inbound.Close())
+	require.NoError(t, v3Inbound.(*InboundV3).Close())
 }
 
 // TestNowhereV3TCPForwarding runs a full Nowhere 3 endpoint pair over the TCP
@@ -314,8 +314,9 @@ func TestNowhereV3TCPForwarding(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, server.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = server.Close() })
+	serverInbound := server.(*InboundV3)
+	require.NoError(t, serverInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = serverInbound.Close() })
 
 	client, err := NewOutbound(context.Background(), router, logger, "nw3-client", option.NowhereOutboundOptions{
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
@@ -392,8 +393,9 @@ func TestOutboundV3InterfaceUpdatedKeepsDialing(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, server.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = server.Close() })
+	serverInbound := server.(*InboundV3)
+	require.NoError(t, serverInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = serverInbound.Close() })
 
 	client, err := NewOutbound(context.Background(), router, logger, "nw3-client", option.NowhereOutboundOptions{
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
@@ -447,8 +449,8 @@ type nw3TestRouter struct {
 	udpFlows atomic.Int64
 }
 
-func (r *nw3TestRouter) Start(adapter.StartStage) error { return nil }
-func (r *nw3TestRouter) Close() error                   { return nil }
+func (r *nw3TestRouter) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+func (r *nw3TestRouter) Close() error                                   { return nil }
 func (r *nw3TestRouter) PreMatch(adapter.InboundContext, []byte) adapter.PreMatchResult {
 	return adapter.PreMatchResult{}
 }

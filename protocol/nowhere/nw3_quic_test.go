@@ -48,8 +48,9 @@ func TestNowhereV3QUICForwarding(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, server.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = server.Close() })
+	serverInbound := server.(*InboundV3)
+	require.NoError(t, serverInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = serverInbound.Close() })
 
 	client, err := NewOutbound(context.Background(), router, logger, "nw3-quic-client", option.NowhereOutboundOptions{
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
@@ -126,8 +127,9 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, portal.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = portal.Close() })
+	portalInbound := portal.(*InboundV3)
+	require.NoError(t, portalInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = portalInbound.Close() })
 
 	client, err := NewOutbound(context.Background(), nil, logger, "nw3-egress-client", option.NowhereOutboundOptions{
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: listenPort},
@@ -147,8 +149,9 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 		Insecure:      true,
 	})
 	require.NoError(t, err)
-	require.NoError(t, primary.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = primary.Close() })
+	primaryEgress := primary.(*EgressInbound)
+	require.NoError(t, primaryEgress.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = primaryEgress.Close() })
 
 	// The primary exit registers asynchronously; flows succeed once it owns the
 	// Portal. Registration has no success signal, so poll the data path.
@@ -167,7 +170,9 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 		Insecure:      true,
 	})
 	require.NoError(t, err)
-	require.NoError(t, secondary.Start(adapter.StartStateStart))
+	secondaryEgress := secondary.(*EgressInbound)
+	require.NoError(t, secondaryEgress.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = secondaryEgress.Close() })
 	time.Sleep(2*nowhereEgressReconnectDelay + time.Second)
 	require.True(t, nw3EgressFlowWorks(t, clientOutbound, echo))
 	require.Equal(t, int64(2), primaryRouter.tcpFlows.Load())
@@ -175,7 +180,7 @@ func TestNowhereV3EgressRegistration(t *testing.T) {
 
 	// Dropping the owner releases the exit; the waiting Egress reconnects and
 	// takes over within one cooldown.
-	require.NoError(t, primary.Close())
+	require.NoError(t, primaryEgress.Close())
 	require.Eventually(t, func() bool {
 		return nw3EgressFlowWorks(t, clientOutbound, echo)
 	}, 15*time.Second, 100*time.Millisecond)

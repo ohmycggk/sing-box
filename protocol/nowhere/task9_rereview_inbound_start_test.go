@@ -126,7 +126,7 @@ func launchTask9RereviewStartCallers(inbound *Inbound, callers int) <-chan error
 		go func() {
 			readyWait.Done()
 			<-begin
-			results <- inbound.Start(adapter.StartStateStart)
+			results <- inbound.Start(adapter.StartStateStart, nil)
 		}()
 	}
 	go func() {

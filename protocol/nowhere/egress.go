@@ -97,13 +97,16 @@ func NewEgressInbound(ctx context.Context, router adapter.Router, logger log.Con
 	}, nil
 }
 
-func (h *EgressInbound) Start(stage adapter.StartStage) error {
+func (h *EgressInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
 	h.runCtx, h.cancelRun = context.WithCancel(h.ctx)
 	h.done = make(chan struct{})
 	go h.run(h.runCtx)
+	if scope != nil {
+		scope.Add(h.Close)
+	}
 	return nil
 }
 

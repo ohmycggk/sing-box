@@ -3,6 +3,7 @@ package cachefile
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -35,39 +36,32 @@ var (
 	}
 
 	cacheIDDefault = []byte("default")
-
-	databaseOptions = bbolt.Options{
-		Timeout:        time.Second,
-		NoFreelistSync: true,
-	}
 )
 
 var _ adapter.CacheFile = (*CacheFile)(nil)
 
 type CacheFile struct {
-	ctx               context.Context
-	logger            logger.Logger
-	path              string
-	cacheID           []byte
-	cacheIDText       string
-	storeFakeIP       bool
-	storeRDRC         bool
-	storeDNS          bool
-	disableExpire     bool
-	rdrcTimeout       time.Duration
-	optimisticTimeout time.Duration
-	bufferSize        int
-	flushInterval     time.Duration
-	DB                *bbolt.DB
-	dbAccess          sync.RWMutex
-	pendingAccess     sync.RWMutex
-	pending           *pendingWrites
-	writing           *pendingWrites
-	flushAccess       sync.Mutex
-	flushTimer        *time.Timer
-	flushSignal       chan struct{}
-	done              chan struct{}
-	closeOnce         sync.Once
+	ctx                context.Context
+	logger             logger.Logger
+	path               string
+	cacheID            []byte
+	cacheIDText        string
+	storeFakeIP        bool
+	storeRDRC          bool
+	storeDNS           bool
+	disableExpire      bool
+	rdrcTimeout        time.Duration
+	optimisticTimeout  time.Duration
+	DB                 *bbolt.DB
+	dbAccess           sync.RWMutex
+	saveFakeIPAccess   sync.RWMutex
+	saveDomain         map[netip.Addr]string
+	saveAddress4       map[string]netip.Addr
+	saveAddress6       map[string]netip.Addr
+	saveRDRCAccess     sync.RWMutex
+	saveRDRC           map[saveCacheKey]bool
+	saveDNSCacheAccess sync.RWMutex
+	saveDNSCache       map[saveCacheKey]saveDNSCacheEntry
 }
 
 type saveCacheKey struct {
@@ -77,7 +71,10 @@ type saveCacheKey struct {
 }
 
 type saveDNSCacheEntry struct {
-	value []byte
+	rawMessage []byte
+	expireAt   time.Time
+	sequence   uint64
+	saving     bool
 }
 
 func New(ctx context.Context, logger logger.Logger, options option.CacheFileOptions) *CacheFile {
@@ -91,40 +88,32 @@ func New(ctx context.Context, logger logger.Logger, options option.CacheFileOpti
 	if options.CacheID != "" {
 		cacheIDBytes = append([]byte{0}, []byte(options.CacheID)...)
 	}
-	//nolint:staticcheck
-	storeRDRC := options.StoreRDRC
-	//nolint:staticcheck
-	rdrcTimeout := time.Duration(options.RDRCTimeout)
-	if storeRDRC {
+	if options.StoreRDRC {
 		deprecated.Report(ctx, deprecated.OptionStoreRDRC)
-		if rdrcTimeout <= 0 {
+	}
+	var rdrcTimeout time.Duration
+	if options.StoreRDRC {
+		if options.RDRCTimeout > 0 {
+			rdrcTimeout = time.Duration(options.RDRCTimeout)
+		} else {
 			rdrcTimeout = 7 * 24 * time.Hour
 		}
-	} else {
-		rdrcTimeout = 0
 	}
-	bufferSize := int(options.BufferSize.Value())
-	if bufferSize == 0 {
-		bufferSize = defaultBufferSize
-	}
-	flushTimer := time.NewTimer(time.Hour)
-	flushTimer.Stop()
 	return &CacheFile{
-		ctx:           ctx,
-		logger:        logger,
-		path:          filemanager.BasePath(ctx, path),
-		cacheID:       cacheIDBytes,
-		cacheIDText:   options.CacheID,
-		storeFakeIP:   options.StoreFakeIP,
-		storeRDRC:     storeRDRC,
-		storeDNS:      options.StoreDNS,
-		rdrcTimeout:   rdrcTimeout,
-		bufferSize:    bufferSize,
-		flushInterval: time.Duration(options.FlushInterval),
-		pending:       newPendingWrites(),
-		flushTimer:    flushTimer,
-		flushSignal:   make(chan struct{}, 1),
-		done:          make(chan struct{}),
+		ctx:          ctx,
+		logger:       logger,
+		path:         filemanager.BasePath(ctx, path),
+		cacheID:      cacheIDBytes,
+		cacheIDText:  options.CacheID,
+		storeFakeIP:  options.StoreFakeIP,
+		storeRDRC:    options.StoreRDRC,
+		storeDNS:     options.StoreDNS,
+		rdrcTimeout:  rdrcTimeout,
+		saveDomain:   make(map[netip.Addr]string),
+		saveAddress4: make(map[string]netip.Addr),
+		saveAddress6: make(map[string]netip.Addr),
+		saveRDRC:     make(map[saveCacheKey]bool),
+		saveDNSCache: make(map[saveCacheKey]saveDNSCacheEntry),
 	}
 }
 
@@ -148,10 +137,20 @@ func (c *CacheFile) SetDisableExpire(disableExpire bool) {
 	c.disableExpire = disableExpire
 }
 
-func (c *CacheFile) Start(stage adapter.StartStage) error {
+func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
-		return c.start()
+		err := c.start()
+		if err != nil {
+			return err
+		}
+		scope.Add(func() error {
+			db := c.database()
+			if db == nil {
+				return nil
+			}
+			return db.Close()
+		})
 	case adapter.StartStateStart:
 		c.startCacheCleanup()
 	}
@@ -184,31 +183,26 @@ func (c *CacheFile) start() error {
 		return err
 	}
 	cacheFile.Close()
+	options := bbolt.Options{Timeout: time.Second}
 	var db *bbolt.DB
 	for range 10 {
-		db, err = bbolt.Open(c.path, fileMode, &databaseOptions)
-		if err != nil {
-			if errors.Is(err, bboltErrors.ErrTimeout) {
-				continue
+		db, err = bbolt.Open(c.path, fileMode, &options)
+		if err == nil {
+			err = checkDatabase(db)
+			if err == nil {
+				break
 			}
-			if E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) {
-				rmErr := filemanager.Remove(c.ctx, c.path)
-				if rmErr != nil {
-					return err
-				}
-			}
+			db.Close()
+		} else if errors.Is(err, bboltErrors.ErrTimeout) {
+			continue
+		} else if !E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		err = checkDatabase(db)
-		if err == nil {
-			break
-		}
 		c.logger.Error("database corrupted: ", err, ": resetting")
-		db.Close()
 		rmErr := filemanager.Remove(c.ctx, c.path)
 		if rmErr != nil {
-			return err
+			return E.Errors(err, E.Cause(rmErr, "reset database"))
 		}
 	}
 	if err != nil {
@@ -243,23 +237,7 @@ func (c *CacheFile) start() error {
 		return err
 	}
 	c.DB = db
-	go c.loopFlush()
 	return nil
-}
-
-func (c *CacheFile) Close() error {
-	c.closeOnce.Do(func() {
-		close(c.done)
-	})
-	c.flushTimer.Stop()
-	c.dbAccess.RLock()
-	db := c.DB
-	c.dbAccess.RUnlock()
-	if db == nil {
-		return nil
-	}
-	c.Flush()
-	return db.Close()
 }
 
 func checkDatabase(db *bbolt.DB) error {
@@ -282,6 +260,9 @@ func (c *CacheFile) database() *bbolt.DB {
 
 func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {
 	db := c.database()
+	if db == nil {
+		return bboltErrors.ErrDatabaseNotOpen
+	}
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -294,6 +275,9 @@ func (c *CacheFile) view(fn func(tx *bbolt.Tx) error) (err error) {
 
 func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
 	db := c.database()
+	if db == nil {
+		return bboltErrors.ErrDatabaseNotOpen
+	}
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -312,6 +296,9 @@ func (c *CacheFile) batch(fn func(tx *bbolt.Tx) error) (err error) {
 
 func (c *CacheFile) update(fn func(tx *bbolt.Tx) error) (err error) {
 	db := c.database()
+	if db == nil {
+		return bboltErrors.ErrDatabaseNotOpen
+	}
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -330,12 +317,20 @@ func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
 	}
 	c.logger.Error("database corrupted: ", reason, ": resetting")
 	failedDB.Close()
-	filemanager.Remove(c.ctx, c.path)
-	db, err := bbolt.Open(c.path, 0o666, &databaseOptions)
-	if err == nil {
-		_ = filemanager.Chown(c.ctx, c.path)
-		c.DB = db
+	err := filemanager.Remove(c.ctx, c.path)
+	if err != nil {
+		c.logger.Error(E.Cause(err, "reset database"))
+		c.DB = nil
+		return
 	}
+	db, err := bbolt.Open(c.path, 0o666, &bbolt.Options{Timeout: time.Second})
+	if err != nil {
+		c.logger.Error(E.Cause(err, "reset database"))
+		c.DB = nil
+		return
+	}
+	_ = filemanager.Chown(c.ctx, c.path)
+	c.DB = db
 }
 
 func (c *CacheFile) StoreFakeIP() bool {

@@ -86,8 +86,9 @@ func startMorphTCPRelay(t *testing.T) (uint16, M.Socksaddr) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, relay.Start(adapter.StartStateStart))
-	t.Cleanup(func() { _ = relay.Close() })
+	relayInbound := relay.(*Inbound)
+	require.NoError(t, relayInbound.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { _ = relayInbound.Close() })
 	return relayPort, echoAddr
 }
 

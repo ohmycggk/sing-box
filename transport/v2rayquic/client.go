@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
@@ -19,7 +20,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-var _ adapter.V2RayClientTransport = (*Client)(nil)
+var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
 type Client struct {
 	ctx        context.Context
@@ -30,23 +31,50 @@ type Client struct {
 	connAccess sync.Mutex
 	conn       common.TypedValue[*clientConnection]
 	rawConn    net.Conn
+	closeIdle  atomic.Bool
 }
 
 type clientConnection struct {
 	*quic.Conn
-	access   sync.Mutex
-	streams  int
-	draining bool
+	access    sync.Mutex
+	streams   int
+	closed    bool
+	closeIdle *atomic.Bool
 }
 
-func (c *clientConnection) releaseStream() {
+func (c *clientConnection) active() bool {
+	c.access.Lock()
+	closed := c.closed
+	c.access.Unlock()
+	return !closed && !common.Done(c.Context())
+}
+
+func (c *clientConnection) acquireStream() bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.closed {
+		return false
+	}
+	c.streams++
+	return true
+}
+
+func (c *clientConnection) releaseStream(keepSession bool) {
 	c.access.Lock()
 	c.streams--
-	drained := c.draining && c.streams == 0
+	closed := c.closeIdle.Load() && !keepSession && c.streams == 0 && c.markClosedLocked()
 	c.access.Unlock()
-	if drained {
+	if closed {
 		c.CloseWithError(0, "")
 	}
+}
+
+func (c *clientConnection) markClosedLocked() bool {
+	if c.closed {
+		return false
+	}
+	c.closed = true
+	return true
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayQUICOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
@@ -67,13 +95,13 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 
 func (c *Client) offer() (*clientConnection, error) {
 	conn := c.conn.Load()
-	if conn != nil && !common.Done(conn.Context()) {
+	if conn != nil && conn.active() {
 		return conn, nil
 	}
 	c.connAccess.Lock()
 	defer c.connAccess.Unlock()
 	conn = c.conn.Load()
-	if conn != nil && !common.Done(conn.Context()) {
+	if conn != nil && conn.active() {
 		return conn, nil
 	}
 	conn, err := c.offerNew()
@@ -99,27 +127,40 @@ func (c *Client) offerNew() (*clientConnection, error) {
 		<-quicConn.Context().Done()
 		udpConn.Close()
 	}()
-	conn := &clientConnection{Conn: quicConn}
+	conn := &clientConnection{Conn: quicConn, closeIdle: &c.closeIdle}
 	c.conn.Store(conn)
 	c.rawConn = udpConn
 	return conn, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
-	conn, err := c.offer()
-	if err != nil {
-		return nil, err
+	for {
+		conn, err := c.offer()
+		if err != nil {
+			return nil, err
+		}
+		if !conn.acquireStream() {
+			continue
+		}
+		stream, err := conn.OpenStream()
+		if err != nil {
+			conn.releaseStream(false)
+			return nil, err
+		}
+		keepSession := adapter.KeepSessionFromContext(ctx)
+		return &StreamWrapper{Conn: conn.Conn, Stream: stream, onClose: func() { conn.releaseStream(keepSession) }}, nil
 	}
-	conn.access.Lock()
-	conn.streams++
-	conn.draining = false
-	conn.access.Unlock()
-	stream, err := conn.OpenStream()
-	if err != nil {
-		conn.releaseStream()
-		return nil, err
+}
+
+func (c *Client) MultiplexEnabled() bool {
+	return true
+}
+
+func (c *Client) SetKeepIdleConnections(keep bool) {
+	c.closeIdle.Store(!keep)
+	if !keep {
+		c.CloseIdleConnections()
 	}
-	return &StreamWrapper{Conn: conn.Conn, Stream: stream, onClose: conn.releaseStream}, nil
 }
 
 func (c *Client) CloseIdleConnections() {
@@ -128,10 +169,9 @@ func (c *Client) CloseIdleConnections() {
 		return
 	}
 	conn.access.Lock()
-	conn.draining = true
-	drained := conn.streams == 0
+	closed := conn.streams == 0 && conn.markClosedLocked()
 	conn.access.Unlock()
-	if drained {
+	if closed {
 		conn.CloseWithError(0, "")
 	}
 }

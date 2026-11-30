@@ -275,7 +275,7 @@ func newPortalUpstream(ctx context.Context, logger log.ContextLogger, observer d
 	return newPortalUpstreamManager(plan.newBundle, logger)
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -303,6 +303,10 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 	enableUDP := h.enableUDP
 	morphKey := h.morphKey
 	h.lifecycleMu.Unlock()
+
+	if scope != nil {
+		scope.Add(h.Close)
+	}
 
 	var err error
 	if tlsConfig != nil {

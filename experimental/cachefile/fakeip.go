@@ -1,6 +1,7 @@
 package cachefile
 
 import (
+	"bytes"
 	"net/netip"
 	"os"
 
@@ -21,7 +22,7 @@ var (
 
 func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 	var metadata adapter.FakeIPMetadata
-	err := c.batch(func(tx *bbolt.Tx) error {
+	err := c.view(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bucketFakeIP)
 		if bucket == nil {
 			return os.ErrNotExist
@@ -29,10 +30,6 @@ func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 		metadataBinary := bucket.Get(keyMetadata)
 		if len(metadataBinary) == 0 {
 			return os.ErrInvalid
-		}
-		err := bucket.Delete(keyMetadata)
-		if err != nil {
-			return err
 		}
 		return metadata.UnmarshalBinary(metadataBinary)
 	})
@@ -43,17 +40,19 @@ func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 }
 
 func (c *CacheFile) FakeIPSaveMetadata(metadata *adapter.FakeIPMetadata) error {
-	c.FakeIPSaveMetadataAsync(metadata)
-	c.Flush()
-	return nil
+	return c.batch(func(tx *bbolt.Tx) error {
+		return putFakeIPMetadata(tx, metadata)
+	})
 }
 
-func (c *CacheFile) FakeIPSaveMetadataAsync(metadata *adapter.FakeIPMetadata) {
-	c.pendingAccess.Lock()
-	defer c.pendingAccess.Unlock()
-	added := c.pending.fakeIPMetadata == nil
-	c.pending.fakeIPMetadata = metadata
-	c.enqueueLocked(added, 0)
+func (c *CacheFile) FakeIPReserve(metadata *adapter.FakeIPMetadata, current netip.Addr, reservedEnd netip.Addr) error {
+	return c.batch(func(tx *bbolt.Tx) error {
+		err := putFakeIPMetadata(tx, metadata)
+		if err != nil {
+			return err
+		}
+		return deleteFakeIPRange(tx, current, reservedEnd)
+	})
 }
 
 func putFakeIPMetadata(tx *bbolt.Tx, metadata *adapter.FakeIPMetadata) error {
@@ -68,74 +67,123 @@ func putFakeIPMetadata(tx *bbolt.Tx, metadata *adapter.FakeIPMetadata) error {
 	return bucket.Put(keyMetadata, metadataBinary)
 }
 
-func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
-	c.queueFakeIP(address, domain)
-	c.Flush()
-	return nil
-}
-
-func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
-	c.queueFakeIP(address, domain)
-}
-
-func (c *CacheFile) queueFakeIP(address netip.Addr, domain string) {
-	c.pendingAccess.Lock()
-	defer c.pendingAccess.Unlock()
-	oldDomain, loaded := c.pending.fakeIPDomain[address]
-	if loaded {
-		if address.Is4() {
-			delete(c.pending.fakeIPAddress4, oldDomain)
-		} else {
-			delete(c.pending.fakeIPAddress6, oldDomain)
+func deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reservedEnd netip.Addr) error {
+	bucket := tx.Bucket(bucketFakeIP)
+	if bucket == nil {
+		return nil
+	}
+	var domainBucket *bbolt.Bucket
+	if current.Is4() {
+		domainBucket = tx.Bucket(bucketFakeIPDomain4)
+	} else {
+		domainBucket = tx.Bucket(bucketFakeIPDomain6)
+	}
+	from := current.AsSlice()
+	to := reservedEnd.AsSlice()
+	wrapped := bytes.Compare(to, from) <= 0
+	var addresses, domains [][]byte
+	cursor := bucket.Cursor()
+	for key, value := cursor.Seek(from); key != nil; key, value = cursor.Next() {
+		if !wrapped && bytes.Compare(key, to) > 0 {
+			break
+		}
+		if len(key) == len(from) && !bytes.Equal(key, from) {
+			addresses = append(addresses, key)
+			domains = append(domains, value)
 		}
 	}
-	c.pending.fakeIPDomain[address] = domain
-	if address.Is4() {
-		c.pending.fakeIPAddress4[domain] = address
-	} else {
-		c.pending.fakeIPAddress6[domain] = address
+	if wrapped {
+		for key, value := cursor.First(); key != nil && bytes.Compare(key, to) <= 0; key, value = cursor.Next() {
+			if len(key) == len(from) {
+				addresses = append(addresses, key)
+				domains = append(domains, value)
+			}
+		}
 	}
-	c.enqueueLocked(!loaded, len(domain)-len(oldDomain))
-}
-
-func putFakeIP(tx *bbolt.Tx, address netip.Addr, domain string) error {
-	bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
-	if err != nil {
-		return err
-	}
-	addressBytes := address.AsSlice()
-	oldDomain := bucket.Get(addressBytes)
-	err = bucket.Put(addressBytes, []byte(domain))
-	if err != nil {
-		return err
-	}
-	if address.Is4() {
-		bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
-	} else {
-		bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
-	}
-	if err != nil {
-		return err
-	}
-	if oldDomain != nil {
-		err = bucket.Delete(oldDomain)
+	for i, address := range addresses {
+		err := bucket.Delete(address)
 		if err != nil {
 			return err
 		}
+		if domainBucket != nil && bytes.Equal(domainBucket.Get(domains[i]), address) {
+			err = domainBucket.Delete(domains[i])
+			if err != nil {
+				return err
+			}
+		}
 	}
-	return bucket.Put([]byte(domain), addressBytes)
+	return nil
+}
+
+func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
+	return c.batch(func(tx *bbolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+		if err != nil {
+			return err
+		}
+		oldDomain := bucket.Get(address.AsSlice())
+		err = bucket.Put(address.AsSlice(), []byte(domain))
+		if err != nil {
+			return err
+		}
+		if address.Is4() {
+			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
+		} else {
+			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
+		}
+		if err != nil {
+			return err
+		}
+		if oldDomain != nil && bytes.Equal(bucket.Get(oldDomain), address.AsSlice()) {
+			err = bucket.Delete(oldDomain)
+			if err != nil {
+				return err
+			}
+		}
+		return bucket.Put([]byte(domain), address.AsSlice())
+	})
+}
+
+func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
+	c.saveFakeIPAccess.Lock()
+	if oldDomain, loaded := c.saveDomain[address]; loaded {
+		if address.Is4() {
+			delete(c.saveAddress4, oldDomain)
+		} else {
+			delete(c.saveAddress6, oldDomain)
+		}
+	}
+	c.saveDomain[address] = domain
+	if address.Is4() {
+		c.saveAddress4[domain] = address
+	} else {
+		c.saveAddress6[domain] = address
+	}
+	c.saveFakeIPAccess.Unlock()
+	go func() {
+		err := c.FakeIPStore(address, domain)
+		if err != nil {
+			logger.Warn("save FakeIP cache: ", err)
+		}
+		c.saveFakeIPAccess.Lock()
+		delete(c.saveDomain, address)
+		if address.Is4() {
+			delete(c.saveAddress4, domain)
+		} else {
+			delete(c.saveAddress6, domain)
+		}
+		c.saveFakeIPAccess.Unlock()
+	}()
 }
 
 func (c *CacheFile) FakeIPLoad(address netip.Addr) (string, bool) {
-	c.pendingAccess.RLock()
-	domain, cached := c.pending.fakeIPDomain[address]
-	if !cached && c.writing != nil {
-		domain, cached = c.writing.fakeIPDomain[address]
-	}
-	c.pendingAccess.RUnlock()
+	c.saveFakeIPAccess.RLock()
+	cachedDomain, cached := c.saveDomain[address]
+	c.saveFakeIPAccess.RUnlock()
 	if cached {
-		return domain, true
+		return cachedDomain, true
 	}
+	var domain string
 	_ = c.view(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bucketFakeIP)
 		if bucket == nil {
@@ -147,25 +195,22 @@ func (c *CacheFile) FakeIPLoad(address netip.Addr) (string, bool) {
 	return domain, domain != ""
 }
 
-func (p *pendingWrites) fakeIPAddress(domain string, isIPv6 bool) (netip.Addr, bool) {
-	if isIPv6 {
-		address, loaded := p.fakeIPAddress6[domain]
-		return address, loaded
-	}
-	address, loaded := p.fakeIPAddress4[domain]
-	return address, loaded
-}
-
 func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bool) {
-	c.pendingAccess.RLock()
-	address, cached := c.pending.fakeIPAddress(domain, isIPv6)
-	if !cached && c.writing != nil {
-		address, cached = c.writing.fakeIPAddress(domain, isIPv6)
+	var (
+		cachedAddress netip.Addr
+		cached        bool
+	)
+	c.saveFakeIPAccess.RLock()
+	if !isIPv6 {
+		cachedAddress, cached = c.saveAddress4[domain]
+	} else {
+		cachedAddress, cached = c.saveAddress6[domain]
 	}
-	c.pendingAccess.RUnlock()
+	c.saveFakeIPAccess.RUnlock()
 	if cached {
-		return address, true
+		return cachedAddress, true
 	}
+	var address netip.Addr
 	_ = c.view(func(tx *bbolt.Tx) error {
 		var bucket *bbolt.Bucket
 		if isIPv6 {
@@ -183,30 +228,16 @@ func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bo
 }
 
 func (c *CacheFile) FakeIPReset() error {
-	c.flushAccess.Lock()
-	defer c.flushAccess.Unlock()
-	c.pendingAccess.Lock()
-	for _, domain := range c.pending.fakeIPDomain {
-		c.pending.count--
-		c.pending.size -= len(domain)
-	}
-	clear(c.pending.fakeIPDomain)
-	clear(c.pending.fakeIPAddress4)
-	clear(c.pending.fakeIPAddress6)
-	if c.pending.fakeIPMetadata != nil {
-		c.pending.fakeIPMetadata = nil
-		c.pending.count--
-	}
-	c.pendingAccess.Unlock()
 	return c.batch(func(tx *bbolt.Tx) error {
-		err := tx.DeleteBucket(bucketFakeIP)
-		if err != nil {
-			return err
+		for _, bucketName := range [][]byte{bucketFakeIP, bucketFakeIPDomain4, bucketFakeIPDomain6} {
+			if tx.Bucket(bucketName) == nil {
+				continue
+			}
+			err := tx.DeleteBucket(bucketName)
+			if err != nil {
+				return err
+			}
 		}
-		err = tx.DeleteBucket(bucketFakeIPDomain4)
-		if err != nil {
-			return err
-		}
-		return tx.DeleteBucket(bucketFakeIPDomain6)
+		return nil
 	})
 }

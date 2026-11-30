@@ -167,6 +167,16 @@ func (o *OutboundV3) InterfaceUpdated(ctx context.Context) {
 	}
 }
 
+func (o *OutboundV3) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateInitialize {
+		return nil
+	}
+	if scope != nil {
+		scope.Add(o.Close)
+	}
+	return nil
+}
+
 func (o *OutboundV3) Close() error {
 	o.mu.Lock()
 	if o.closed {
